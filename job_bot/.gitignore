@@ -1,0 +1,6 @@
+# personal data, secrets and generated files: never commit
+__pycache__/
+*.pyc
+data/
+output/
+applications.csv

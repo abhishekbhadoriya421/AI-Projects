@@ -1,0 +1,7 @@
+# Only for training jobbot-mini on the GPU (about 3 GB download):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+#   pip install -r requirements-train.txt
+transformers
+peft
+accelerate
+safetensors

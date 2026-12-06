@@ -1,25 +1,26 @@
-"""Job Bot: search jobs -> score fit with a local Ollama model -> tailor resume +
-cover letter -> help you apply and track applications.
+"""Job Bot: search jobs -> analyse each one with a local Ollama model (summary, fit score,
+shortlist chance, resume changes, skills to learn) -> tailor resume + cover letter for the
+best matches -> apply with your permission. Everything is stored in MySQL (db.py).
 
 Usage:
   python main.py test                      # check the Ollama connection
-  python main.py run                       # search, score, tailor
-  python main.py tailor --jd job.txt       # tailor for a job you found yourself (paste JD in a file)
-  python main.py apply                     # review tailored jobs, open them, mark as applied
-  python main.py status                    # show the application tracker
+  python main.py run                       # search, analyse, tailor the best matches
+  python main.py tailor --jd job.txt       # tailor for a job you found yourself
+  python main.py status                    # show your jobs
+  python main.py skills                    # skills to study, from recent job searches
 """
 import argparse
 import json
 import os
 import sys
 import time
-import webbrowser
 from datetime import datetime
 from pathlib import Path
 
 import yaml
 
 import agent
+import db
 import utils
 from job_sources import search_jobs
 from ollama_client import OllamaClient, OllamaError
@@ -27,8 +28,6 @@ from ollama_client import OllamaClient, OllamaError
 ROOT = Path(__file__).parent
 os.chdir(ROOT)
 OUT = ROOT / "output"
-
-
 SETTINGS = ROOT / "data" / "settings.json"   # changes made from the phone / web app
 
 
@@ -48,12 +47,16 @@ def load_cfg():
     return cfg
 
 
-def make_llm(cfg):
+def make_llm(cfg, model=None):
     o = cfg["ollama"]
-    llm = OllamaClient(o["host"], o["model"], o.get("num_ctx", 8192),
+    llm = OllamaClient(o["host"], model or o["model"], o.get("num_ctx", 8192),
                        o.get("temperature", 0.3), o.get("timeout", 900), o.get("think"))
     llm.check()
     return llm
+
+
+def years_exp(cfg):
+    return cfg.get("profile", {}).get("years_experience")
 
 
 def process_job(llm, cfg, resume, job, analysis, log=print):
@@ -80,14 +83,14 @@ def process_job(llm, cfg, resume, job, analysis, log=print):
             removed += removed2
             check = agent.verify(llm, resume, tailored)
         if check.get("fabricated_claims"):
-            log(f"    ! REVIEW fact_check.json before using this resume")
+            log("    ! REVIEW the fact-check note before using this resume")
 
     log("    writing cover letter...")
     letter, removed_l = agent.sanitize(agent.cover_letter(llm, resume, job, forbidden),
                                        resume, forbidden)
     removed += removed_l
     if removed:
-        log(f"    removed {len(removed)} unsupported item(s) (see fact_check.json)")
+        log(f"    removed {len(removed)} unsupported item(s)")
     utils.save_json(check | {"kept_out_skills": forbidden, "auto_removed": removed},
                     folder / "fact_check.json")
 
@@ -104,40 +107,57 @@ def cmd_test(cfg):
     print(f"Using: {llm.model}. Sending a test prompt...")
     t = time.time()
     print("Reply:", llm.ask("You are concise.", "In one sentence, what can you help a job seeker with?"))
-    data = llm.ask_json("Reply in JSON.", "Give {\"skills\": [3 skills of a python developer]}")
-    print("JSON mode:", data)
+    print("JSON mode:", llm.ask_json("Reply in JSON.", "Give {\"skills\": [3 skills of a python developer]}"))
     print(f"OK ({time.time() - t:.1f}s)")
+    print("Database:", db.status())
 
 
-SKIPPED = ROOT / "data" / "skipped"
+def job_from_row(row):
+    return {k: row.get(k) or "" for k in ("source", "title", "company", "location", "url",
+                                          "description")} | {"date": row.get("posted") or ""}
 
 
-def save_skipped(job, analysis):
-    SKIPPED.mkdir(parents=True, exist_ok=True)
-    utils.save_json(job | {"analysis": analysis}, SKIPPED / f"{utils.job_id(job['url'])}.json")
+def save_analysis(jid, job, a, status, run_id=None):
+    db.save_job(jid, job, status=status, score=a.get("score"), verdict=a.get("verdict"),
+                shortlist_chance=a.get("shortlist_chance"), years_required=a.get("years_required"),
+                summary=a.get("summary") or a.get("reason"), analysis=a, run_id=run_id)
 
 
-def load_skipped(jid):
-    p = SKIPPED / f"{jid}.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+def tailor_job(cfg, jid, log=print, llm=None, resume=None):
+    """Tailor resume + cover letter for a job already in the database."""
+    row = db.get_job(jid)
+    if not row:
+        raise FileNotFoundError("Job not found")
+    llm = llm or make_llm(cfg)
+    resume = resume or utils.load_resume(cfg["profile"]["resume_file"])
+    job = job_from_row(row)
+    a = row.get("analysis")
+    if not a:
+        log("    analysing first...")
+        a = agent.score_job(llm, resume, job, years_exp(cfg))
+        save_analysis(jid, job, a, row["status"])
+    folder = process_job(llm, cfg, resume, job, a, log=log)
+    keep = row["status"] if row["status"] in ("applied", "interview", "offer") else "ready"
+    db.update_job(jid, status=keep, folder=str(folder))
+    db.add_event(jid, "tailored", folder.name)
+    log(f"    saved: {folder.name}")
+    return folder
 
 
-def tailor_skipped(cfg, jid, log=print):
-    """Tailor a job the scorer skipped (you decided to apply anyway)."""
-    data = load_skipped(jid)
-    if not data:
-        raise FileNotFoundError("No saved description for this job.")
-    analysis = data.pop("analysis")
-    llm = make_llm(cfg)
-    resume = utils.load_resume(cfg["profile"]["resume_file"])
-    folder = process_job(llm, cfg, resume, data, analysis, log=log)
-    utils.add_to_tracker(data, "ready", analysis.get("score", ""), folder)
-    log(f"Saved: {folder.name}")
-    return jid
+def prescreen(cfg, job):
+    """Optional fast check with your trained jobbot-mini model. Returns a score or None."""
+    name = cfg["matching"].get("prescreen_model")
+    if not name:
+        return None
+    import trainer
+    try:
+        return trainer.prescreen(cfg["ollama"]["host"], name, job)
+    except Exception:  # noqa: BLE001 - pre-screen is only an optimisation
+        return None
 
 
-def cmd_run(cfg, log=print, stop=None):
-    """Search -> score -> tailor. `log` receives progress lines; `stop` is a threading.Event."""
+def cmd_run(cfg, log=print, stop=None, run_id=None):
+    """Search -> analyse every new job -> tailor the best ones. Returns a digest of the run."""
     def check_stop():
         if stop is not None and stop.is_set():
             raise Stopped()
@@ -145,97 +165,115 @@ def cmd_run(cfg, log=print, stop=None):
     llm = make_llm(cfg)
     resume = utils.load_resume(cfg["profile"]["resume_file"])
     m = cfg["matching"]
+    have = years_exp(cfg)
+    max_gap = float(m.get("max_years_gap", 3))
+    stats = {"found": 0, "new": 0, "analysed": 0, "matched": 0, "tailored": 0,
+             "skipped_experience": 0, "skipped_prescreen": 0}
 
     log("Searching jobs...")
     jobs = search_jobs(cfg, log=log)
-    known = utils.known_urls()
-    jobs = [j for j in jobs if j["url"] not in known]
-    log(f"{len(jobs)} new jobs after filters.")
+    stats["found"] = len(jobs)
+    by_id = {utils.job_id(j["url"]): j for j in jobs}
+    known = db.known_ids(by_id)
+    db.touch_jobs(known)
+    new = [(jid, j) for jid, j in by_id.items() if jid not in known]
+    stats["new"] = len(new)
+    limit = int(m.get("max_jobs_to_score", 30))
+    log(f"{len(new)} new jobs ({len(known)} already seen). Analysing up to {limit}.")
 
-    tailored = 0
-    for i, job in enumerate(jobs, 1):
+    matched = []
+    for i, (jid, job) in enumerate(new[:limit], 1):
         check_stop()
-        if tailored >= m["max_jobs_to_tailor"]:
-            log(f"Reached max_jobs_to_tailor={m['max_jobs_to_tailor']}. Run again for more.")
-            break
-        log(f"[{i}/{len(jobs)}] {job['title']} @ {job['company']} ({job['location']})")
+        log(f"[{i}/{min(len(new), limit)}] {job['title']} @ {job['company']} ({job['location']})")
+        need = agent.years_required(job["description"])
+        if need and have and need - float(have) >= max_gap:
+            log(f"    skipped: asks for {need:g}+ years (you have {have})")
+            db.save_job(jid, job, status="skipped", years_required=need, run_id=run_id,
+                        summary=f"Asks for {need:g}+ years of experience.", shortlist_chance=5)
+            stats["skipped_experience"] += 1
+            continue
+        pre = prescreen(cfg, job)
+        if pre is not None and pre < m["min_score"] - 15:
+            log(f"    skipped by jobbot-mini pre-screen (score {pre})")
+            db.save_job(jid, job, status="skipped", prescreen_score=pre, run_id=run_id,
+                        summary=f"Pre-screened out by jobbot-mini (score {pre}).")
+            stats["skipped_prescreen"] += 1
+            continue
         try:
-            a = agent.score_job(llm, resume, job)
+            a = agent.score_job(llm, resume, job, have)
         except OllamaError as e:
-            log(f"    scoring failed: {e}")
+            log(f"    analysis failed: {e}")
             continue
-        log(f"    score {a['score']} ({a['verdict']}): {a['reason'][:150]}")
-        if a["score"] < m["min_score"]:
-            utils.add_to_tracker(job, "skipped", a["score"])
-            save_skipped(job, a)   # so you can still "tailor anyway" from the app
-            continue
+        stats["analysed"] += 1
+        ok = a["score"] >= m["min_score"]
+        save_analysis(jid, job, a, "scored" if ok else "skipped", run_id)
+        if pre is not None:
+            db.update_job(jid, prescreen_score=pre)
+        log(f"    score {a['score']} · shortlist chance {a['shortlist_chance']}% · {a['summary'][:120]}")
+        if ok:
+            matched.append((a["score"] + a["shortlist_chance"] / 2, jid, job, a))
+    stats["matched"] = len(matched)
+
+    matched.sort(key=lambda t: t[0], reverse=True)
+    for _, jid, job, a in matched[:m["max_jobs_to_tailor"]]:
         check_stop()
+        log(f"Tailoring: {job['title']} @ {job['company']}")
         try:
-            folder = process_job(llm, cfg, resume, job, a, log=log)
+            tailor_job(cfg, jid, log, llm, resume)
+            stats["tailored"] += 1
         except OllamaError as e:
             log(f"    tailoring failed: {e}")
-            continue
-        utils.add_to_tracker(job, "ready", a["score"], folder)
-        tailored += 1
-        log(f"    saved: {folder.name}")
-    log(f"Done. {tailored} job(s) ready to review.")
-    return tailored
+    if len(matched) > m["max_jobs_to_tailor"]:
+        log(f"{len(matched) - m['max_jobs_to_tailor']} more match(es) saved as 'Matched': "
+            "tailor them from the app.")
+
+    top = [{"id": jid, "title": job["title"], "company": job["company"], "score": a["score"],
+            "chance": a["shortlist_chance"], "summary": a["summary"][:200]}
+           for _, jid, job, a in matched[:5]]
+    from collections import Counter
+    gaps = Counter(s.strip().lower() for _, _, _, a in matched for s in a.get("skills_to_learn", []))
+    digest = stats | {"top": top, "skills": [s for s, _ in gaps.most_common(6)],
+                      "finished": db.now().strftime("%Y-%m-%d %H:%M")}
+    log(f"Done. {stats['analysed']} analysed, {stats['matched']} matched, "
+        f"{stats['tailored']} tailored.")
+    if run_id:
+        db.run_digest(run_id, digest)
+
+    try:
+        import skills
+        skills.daily_report(cfg, llm, log)
+    except Exception as e:  # noqa: BLE001 - the report is a bonus; never fail the run for it
+        log(f"(skills report skipped: {e})")
+    return digest
 
 
 def tailor_text(cfg, description, url="", title="Target role", company="Company", log=print):
-    """Score + tailor for a job description the user pasted."""
+    """Analyse + tailor for a job description the user pasted."""
     llm = make_llm(cfg)
     resume = utils.load_resume(cfg["profile"]["resume_file"])
     job = {"source": "manual", "title": title, "company": company, "location": "",
            "url": url or f"manual:{utils.slug(company)}_{utils.slug(title)}_{datetime.now():%H%M%S}",
            "description": description, "date": ""}
-    a = agent.score_job(llm, resume, job)
-    log(f"Fit score {a['score']} ({a['verdict']}): {a['reason']}")
+    jid = utils.job_id(job["url"])
+    a = agent.score_job(llm, resume, job, years_exp(cfg))
+    log(f"Fit score {a['score']} · shortlist chance {a['shortlist_chance']}%: {a['summary']}")
     log(f"Missing: {', '.join(a['missing_skills']) or '-'}")
-    folder = process_job(llm, cfg, resume, job, a, log=log)
-    utils.add_to_tracker(job, "ready", a["score"], folder)
-    log(f"Saved: {folder.name}")
-    return utils.job_id(job["url"])
-
-
-def cmd_tailor(cfg, jd_file, url, title, company):
-    tailor_text(cfg, Path(jd_file).read_text(encoding="utf-8"), url, title, company)
-
-
-def cmd_apply(_cfg):
-    rows = utils.read_tracker()
-    ready = [r for r in rows if r["status"] == "ready"]
-    if not ready:
-        print("Nothing ready. Run: python main.py run")
-        return
-    for r in ready:
-        print(f"\n{r['title']} @ {r['company']}  (score {r['score']}, {r['location']})\n  {r['url']}")
-        while True:
-            c = input("  [o]pen job + files  [a]pplied  [s]kip  [r]eject  [q]uit > ").strip().lower()
-            if c == "o":
-                if r["url"].startswith("http"):
-                    webbrowser.open(r["url"])
-                if r["folder"] and Path(r["folder"]).exists():
-                    os.startfile(r["folder"])  # resume.docx + cover_letter.txt
-                continue
-            if c in ("a", "r"):
-                r["status"] = "applied" if c == "a" else "rejected"
-                r["date"] = datetime.now().strftime("%Y-%m-%d")
-                utils.write_tracker(rows)
-            if c == "q":
-                return
-            break
+    save_analysis(jid, job, a, "scored")
+    tailor_job(cfg, jid, log, llm, resume)
+    return jid
 
 
 def cmd_status(_cfg):
-    rows = utils.read_tracker()
-    counts = {}
-    for r in rows:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
-    print(counts or "Tracker is empty.")
-    for r in rows:
-        if r["status"] in ("ready", "applied"):
-            print(f"  {r['status']:8s} {r['score']:>3s}  {r['title'][:40]:40s} {r['company'][:25]}")
+    print(db.counts())
+    for r in db.list_jobs("all", 50):
+        print(f"  {r['status']:9s} {str(r['score'] or ''):>3s} {str(r['shortlist_chance'] or ''):>3s}%"
+              f"  {r['title'][:40]:40s} {r['company'][:25]}")
+
+
+def cmd_skills(cfg):
+    import skills
+    rep = skills.make_report(cfg, make_llm(cfg), 7, print)
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
 
 
 def main():
@@ -248,17 +286,26 @@ def main():
     t.add_argument("--url", default="")
     t.add_argument("--title", default="Target role")
     t.add_argument("--company", default="Company")
-    sub.add_parser("apply")
     sub.add_parser("status")
+    sub.add_parser("skills")
     args = p.parse_args()
 
     cfg = load_cfg()
     try:
         if args.cmd == "tailor":
-            cmd_tailor(cfg, args.jd, args.url, args.title, args.company)
+            tailor_text(cfg, Path(args.jd).read_text(encoding="utf-8"), args.url, args.title,
+                        args.company)
+        elif args.cmd == "run":
+            rid = db.run_start("run", "Find & analyse jobs (command line)")
+            state = "error"
+            try:
+                cmd_run(cfg, log=lambda m: (print(m), db.log(rid, m)), run_id=rid)
+                state = "done"
+            finally:
+                db.run_finish(rid, state)
         else:
-            {"test": cmd_test, "run": cmd_run, "apply": cmd_apply, "status": cmd_status}[args.cmd](cfg)
-    except (OllamaError, FileNotFoundError) as e:
+            {"test": cmd_test, "status": cmd_status, "skills": cmd_skills}[args.cmd](cfg)
+    except (OllamaError, FileNotFoundError, db.NotConfigured) as e:
         sys.exit(f"Error: {e}")
 
 

@@ -9,15 +9,21 @@ MAX_JD_CHARS = 6000  # keep prompts inside the context window
 SCORE_SCHEMA = {
     "type": "object",
     "properties": {
+        "summary": {"type": "string"},
         "score": {"type": "integer", "minimum": 0, "maximum": 100},
         "verdict": {"type": "string", "enum": ["apply", "maybe", "skip"]},
+        "shortlist_chance": {"type": "integer", "minimum": 0, "maximum": 100},
+        "chance_reason": {"type": "string"},
         "matching_skills": {"type": "array", "items": {"type": "string"}},
         "missing_skills": {"type": "array", "items": {"type": "string"}},
         "keywords_to_use": {"type": "array", "items": {"type": "string"}},
+        "resume_changes": {"type": "array", "items": {"type": "string"}},
+        "skills_to_learn": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
     },
-    "required": ["score", "verdict", "matching_skills", "missing_skills",
-                 "keywords_to_use", "reason"],
+    "required": ["summary", "score", "verdict", "shortlist_chance", "chance_reason",
+                 "matching_skills", "missing_skills", "keywords_to_use", "resume_changes",
+                 "skills_to_learn", "reason"],
 }
 
 VERIFY_SCHEMA = {
@@ -35,14 +41,120 @@ def _job_text(job):
             f"{job['description'][:MAX_JD_CHARS]}")
 
 
-def score_job(llm, resume, job):
-    system = ("You are a strict technical recruiter. Compare the candidate's resume with the job. "
-              "Score 0-100 for how well the candidate meets the REQUIRED qualifications "
-              "(experience level, core skills, location/eligibility). Be honest; do not inflate. "
-              "keywords_to_use = important job keywords the candidate genuinely has. "
-              "Reply in JSON.")
+YEARS_RE = re.compile(r"(\d{1,2}(?:\.\d)?)\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*)?\+?\s*"
+                      r"(?:years?|yrs?)\b(?:\W+\w+){0,4}?\W+(?:experience|exp\b|professional|"
+                      r"industry|working|hands-on|building|developing|in\b|of\b|with\b)", re.I)
+
+
+def years_required(text):
+    """Minimum years of experience the job asks for, or None. '3-5 years' -> 3, '5+ yrs' -> 5."""
+    found = [float(m.group(1)) for m in YEARS_RE.finditer(text or "")]
+    found = [y for y in found if 0 < y <= 15]
+    return max(found[:3]) if found else None
+
+
+def score_job(llm, resume, job, years_exp=None):
+    """One AI call: fit score, short job summary, shortlist chance, resume changes, skills to learn."""
+    system = (
+        "You are a strict technical recruiter. Compare the candidate's resume with the job.\n"
+        "summary: 2-3 short sentences ONLY about the job (not the candidate): what the role is, "
+        "main tech stack, seniority, location/remote, and salary if the job states one.\n"
+        "score 0-100: how well the candidate meets the REQUIRED qualifications (experience level, "
+        "core skills, location/eligibility). Be honest; do not inflate.\n"
+        "shortlist_chance 0-100: realistic chance a recruiter shortlists this candidate for an "
+        "interview. Lower it for missing must-have skills, fewer years than asked, location or "
+        "work-permit limits, and very competitive worldwide-remote roles. chance_reason: one "
+        "sentence.\n"
+        "keywords_to_use: important job keywords the candidate genuinely has.\n"
+        "resume_changes: up to 5 concrete edits that make the resume fit THIS job using only facts "
+        "already in the resume (e.g. move a relevant bullet up, mirror the job's wording, put a "
+        "matching project first). Never suggest adding skills or experience the candidate lacks.\n"
+        "skills_to_learn: up to 5 short skill names the job wants that the candidate lacks "
+        "(e.g. 'Docker', 'AWS Lambda').\n"
+        "Reply in JSON.")
+    if years_exp:
+        system += f"\nThe candidate has about {years_exp} years of professional experience."
     user = f"RESUME:\n{resume}\n\n---\nJOB:\n{_job_text(job)}"
-    return llm.ask_json(system + learning.addendum("score"), user, schema=SCORE_SCHEMA)
+    a = llm.ask_json(system + learning.addendum("score"), user, schema=SCORE_SCHEMA)
+    return clean_analysis(adjust(a, years_required(job.get("description", "")), years_exp), resume)
+
+
+def clean_analysis(a, resume):
+    """Keep the analysis honest: 'matching' skills must be in the resume, suggested edits must
+    not add skills, summary stays short. Also applied to older stored analyses when shown."""
+    a = dict(a)
+    a["matching_skills"] = [s for s in a.get("matching_skills") or [] if _in_resume(s, resume)
+                            or all(_in_resume(w, resume) for w in re.split(r"[/,]| and ", s) if w.strip())]
+    a["resume_changes"] = honest_changes(a.get("resume_changes") or [], resume, forbidden_terms(resume, a))
+    if a.get("summary"):
+        a["summary"] = " ".join(re.split(r"(?<=[.!?])\s+", a["summary"].strip())[:3])
+    return a
+
+
+TECH_TOKEN = re.compile(r"\b(?:[A-Za-z]+\d[\w.+#]*|[A-Za-z]+\.(?:js|ts|io|net)|[A-Z]{2,}[a-z]*\d*|"
+                        r"[a-z]+[A-Z]\w*)\b")
+
+
+def honest_changes(changes, resume, forbidden):
+    """Drop suggested resume edits that would add skills or tools the resume doesn't have."""
+    keep = []
+    for c in changes:
+        if re.search(r"familiar(ity)? with|basic knowledge|exposure to|learn(ing)?\b", c, re.I):
+            continue
+        if any(_has(t, c) for t in forbidden):
+            continue
+        quoted = " ".join(re.findall(r"['\"‘“]([^'\"’”]{4,})['\"’”]", c))
+        if any(not _in_resume(tok, resume) for tok in TECH_TOKEN.findall(quoted) if len(tok) > 2):
+            continue
+        keep.append(c)
+    return keep
+
+
+def _in_resume(tok, resume):
+    """'Express.js' ~ 'Express JS' ~ 'Express', 'RESTful' ~ 'REST'."""
+    variants = {tok, re.sub(r"\.?js$", "", tok, flags=re.I), re.sub(r"ful$", "", tok)}
+    return any(len(v) > 1 and _has(v, resume) for v in variants)
+
+
+def adjust(a, need, have):
+    """Code-level sanity checks on the model's numbers."""
+    a["score"] = max(0, min(100, int(a.get("score") or 0)))
+    chance = max(0, min(100, int(a.get("shortlist_chance") or 0)))
+    chance = min(chance, a["score"] + 10)           # can't be much likelier than the fit itself
+    if need and have:
+        gap = need - float(have)
+        if gap >= 2:
+            chance = min(chance, 20)
+            a["chance_reason"] = (f"Asks for {need:g}+ years, you have {have}. "
+                                  + a.get("chance_reason", ""))
+        elif gap > 0.5:
+            chance = min(chance, 45)
+    a["shortlist_chance"] = chance
+    a["years_required"] = need
+    for k in ("resume_changes", "skills_to_learn", "missing_skills", "matching_skills",
+              "keywords_to_use"):
+        a[k] = [str(i).strip() for i in (a.get(k) or []) if str(i).strip()][:8]
+    a.setdefault("summary", a.get("reason", ""))
+    return a
+
+
+ANSWER_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}},
+                 "required": ["answer"]}
+
+
+def answer_question(llm, resume, job, question):
+    """Short honest answer to an open application question (e.g. 'Why do you want to join?')."""
+    system = ("You fill in a job application for the candidate, in the first person.\n"
+              "Motivation or experience questions ('Why do you want to work here?', 'Tell us "
+              "about a project', 'Why are you a good fit?'): answer in 2-4 sentences by linking "
+              "what the job does to the candidate's REAL experience, projects and skills from "
+              "the resume. Never invent experience, employers, numbers or skills.\n"
+              "Factual questions the resume does not state (salary, notice period, visa or work "
+              "permit, dates, legal or personal questions): answer with an empty string.\n"
+              "No placeholders. Reply in JSON.")
+    user = (f"RESUME:\n{resume}\n\n---\nJOB:\n{_job_text(job)[:2500]}\n\n---\n"
+            f"QUESTION: {question}")
+    return llm.ask_json(system, user, schema=ANSWER_SCHEMA).get("answer", "").strip()
 
 
 # ---------- code-level guards (small models don't always obey prompt rules) ----------

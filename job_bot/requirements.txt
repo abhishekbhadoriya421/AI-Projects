@@ -6,4 +6,8 @@ fastapi
 uvicorn[standard]
 qrcode
 pillow
+pymysql
+cryptography
+markdown
+playwright        # then once: python -m playwright install chromium
 # optional, for Indeed/LinkedIn/Naukri:  python-jobspy

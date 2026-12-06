@@ -8,28 +8,26 @@ How the bot "learns" (nothing changes without your approval):
   3. You approve / edit / reject each lesson. Only APPROVED lessons are added to the prompts.
   4. Optionally you approve building a custom Ollama model ("jobbot") that has the approved
      lessons built into its system prompt, for the chat terminal and the pipeline.
-  5. Approved edits are exported as a training dataset (JSONL) for real fine-tuning later on
-     stronger hardware. Weight fine-tuning is not possible on a 4 GB GPU.
+  5. Approved edits are exported as a training dataset (JSONL). The small "jobbot-mini" model
+     (trainer.py) is fine-tuned on this laptop from the bot's own job analyses, with your approval.
 
 The hard safety rules (never invent skills, etc.) live in code (agent.sanitize) and cannot be
 overridden by a lesson.
 """
 import difflib
 import json
-import threading
 import time
 import uuid
 from pathlib import Path
 
 import requests
 
+import db
+
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"
-FEEDBACK = DATA / "feedback.jsonl"
-LESSONS = DATA / "lessons.json"
 DATASET = DATA / "training_dataset.jsonl"
 KINDS = ["score", "resume", "cover", "chat", "all"]
-_lock = threading.RLock()
 
 LESSON_SCHEMA = {
     "type": "object",
@@ -50,68 +48,41 @@ def _now():
     return time.strftime("%Y-%m-%d %H:%M")
 
 
-# ---------- feedback ----------
+# ---------- feedback (stored in MySQL) ----------
 def add_feedback(kind, rating="", comment="", job=None, before="", after=""):
     """rating: 'up' | 'down' | outcome such as 'interview' / 'rejected' / 'edit'."""
-    DATA.mkdir(exist_ok=True)
     item = {"id": uuid.uuid4().hex[:8], "ts": _now(), "kind": kind, "rating": rating,
             "comment": comment.strip(), "job": job or {}, "analyzed": False}
     if before or after:
         item["before"], item["after"] = before, after
-    with _lock, FEEDBACK.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    db.fb_add(item)
     return item
 
 
 def list_feedback():
-    if not FEEDBACK.exists():
-        return []
-    with _lock:
-        return [json.loads(l) for l in FEEDBACK.read_text(encoding="utf-8").splitlines() if l.strip()]
-
-
-def _save_feedback(items):
-    with _lock:
-        FEEDBACK.write_text("".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items),
-                            encoding="utf-8")
+    return db.fb_list()
 
 
 # ---------- lessons ----------
 def lessons():
-    if not LESSONS.exists():
-        return []
-    with _lock:
-        return json.loads(LESSONS.read_text(encoding="utf-8"))
-
-
-def _save_lessons(items):
-    DATA.mkdir(exist_ok=True)
-    with _lock:
-        LESSONS.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+    return db.lessons()
 
 
 def set_lesson(lesson_id, status=None, text=None, kind=None):
-    items = lessons()
-    for l in items:
-        if l["id"] == lesson_id:
-            if status in ("pending", "approved", "rejected", "disabled"):
-                l["status"] = status
-                l["decided"] = _now()
-            if text:
-                l["text"] = text.strip()
-            if kind in KINDS:
-                l["kind"] = kind
-            _save_lessons(items)
-            return l
-    return None
+    f = {}
+    if status in ("pending", "approved", "rejected", "disabled"):
+        f |= {"status": status, "decided": db.now()}
+    if text:
+        f["text"] = text.strip()
+    if kind in KINDS:
+        f["kind"] = kind
+    return db.lesson_update(lesson_id, **f)
 
 
-def add_lesson(text, kind="all", status="approved", why="added by you"):
-    items = lessons()
+def add_lesson(text, kind="all", status="approved", why="added by you", source="manual"):
     item = {"id": uuid.uuid4().hex[:8], "kind": kind, "text": text.strip(), "why": why,
-            "status": status, "created": _now(), "source": "manual"}
-    items.append(item)
-    _save_lessons(items)
+            "status": status, "source": source}
+    db.lesson_add(item)
     return item
 
 
@@ -159,20 +130,13 @@ def propose_lessons(llm, log=print):
     out = llm.ask_json(system, user, schema=LESSON_SCHEMA)
     have = {t.lower() for t in existing}
     added = []
-    all_lessons = lessons()
     for l in out.get("lessons", [])[:5]:
         text = " ".join(l.get("text", "").split())
         if not text or text.lower() in have:
             continue
-        item = {"id": uuid.uuid4().hex[:8], "kind": l.get("kind", "all"), "text": text,
-                "why": l.get("why", ""), "status": "pending", "created": _now(),
-                "source": f"{len(new_fb)} feedback item(s)"}
-        all_lessons.append(item)
-        added.append(item)
-    _save_lessons(all_lessons)
-    for f in items:
-        f["analyzed"] = True
-    _save_feedback(items)
+        added.append(add_lesson(text, l.get("kind", "all") if l.get("kind") in KINDS else "all",
+                                "pending", l.get("why", ""), f"{len(new_fb)} feedback item(s)"))
+    db.fb_mark_analyzed()
     log(f"Proposed {len(added)} new lesson(s). Review them in the Learn tab.")
     return added
 
@@ -219,5 +183,4 @@ def summary():
     count = lambda s: sum(1 for l in ls if l["status"] == s)
     return {"feedback_total": len(fb), "feedback_new": sum(1 for f in fb if not f.get("analyzed")),
             "pending": count("pending"), "approved": count("approved"),
-            "lessons": sorted(ls, key=lambda l: (l["status"] != "pending", l["created"]),
-                              reverse=False)}
+            "lessons": sorted(ls, key=lambda l: (l["status"] != "pending", l["created"] or ""))}

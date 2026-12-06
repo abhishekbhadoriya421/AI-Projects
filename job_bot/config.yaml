@@ -14,6 +14,7 @@ ollama:
 
 profile:
   resume_file: my_resume.md # .md / .txt / .pdf / .docx (a full path also works)
+  years_experience: 2.5     # used for shortlist chance and to skip clearly too-senior jobs
 
 search:
   keywords: ["node.js developer", "typescript developer", "backend developer", "full stack developer"]
@@ -35,9 +36,21 @@ jobspy:
   results_wanted: 20
 
 matching:
-  min_score: 65 # only tailor jobs the LLM scores >= this
-  max_jobs_to_tailor: 5 # per run (each takes a few minutes on this GPU)
+  min_score: 65 # jobs scoring >= this are "Matched"
+  max_jobs_to_score: 30 # new jobs analysed per run (summary, score, shortlist chance)
+  max_jobs_to_tailor: 5 # best matches tailored per run (each takes a few minutes on this GPU)
+  max_years_gap: 3 # skip without AI if a job asks for this many more years than you have
   verify_no_fabrication: true
+  prescreen_model: "" # "jobbot-mini" after you train it (Mini model screen); "" = off
+
+# ---------------- Applying for you (only jobs you select and approve in the app) ----------------
+# Your name / email / phone / LinkedIn come from your resume. Extra answers (notice period,
+# expected salary, custom questions) are set in the app: Settings -> Apply profile.
+# They are saved in data/settings.json, which is not committed to git.
+apply:
+  max_per_day: 15 # never submit more than this many applications per day
+  ai_answers: true # answer open questions ("Why do you want to join?") from your resume
+  headless: true # false = you can watch the browser fill the form on the laptop
 
 # ---------------- Phone / web app server ----------------
 server:
@@ -45,4 +58,10 @@ server:
   port: 8000
 
 schedule:
-  auto_run_every_hours: 0   # e.g. 6 = search & tailor automatically every 6 hours (0 = off)
+  auto_run_every_hours: 5   # search & analyse automatically every 5 hours (0 = off)
+
+# ---------------- Code editor + shell in the app (Code tab) ----------------
+# Lets you edit this project and run commands on the laptop from your phone.
+# Only works through Tailscale or on the laptop itself, never over plain Wi-Fi.
+ide:
+  enabled: true

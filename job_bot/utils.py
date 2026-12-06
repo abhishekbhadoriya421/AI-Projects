@@ -1,17 +1,10 @@
-"""Resume loading, Markdown -> DOCX export, and the application tracker."""
-import csv
-import json
+"""Resume loading and Markdown -> DOCX / PDF export. (Job tracking lives in db.py / MySQL.)"""
 import hashlib
+import json
 import re
-import threading
-from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).parent
-TRACKER = ROOT / "applications.csv"
-FIELDS = ["date", "status", "score", "title", "company", "location", "source", "url", "folder", "note"]
-STATUSES = ["ready", "applied", "interview", "offer", "rejected", "skipped"]
-_lock = threading.RLock()  # the web server and the job runner both write the tracker
 
 
 def resolve_path(path):
@@ -71,57 +64,36 @@ def markdown_to_docx(md, out_path):
     doc.save(out_path)
 
 
-# ---------- tracker ----------
 def job_id(url):
     return hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
 
 
-def read_tracker():
-    with _lock:
-        if not TRACKER.exists():
-            return []
-        with TRACKER.open(newline="", encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
-    for r in rows:
-        r["id"] = job_id(r["url"])
-        r.setdefault("note", "")
-    return rows
+RESUME_CSS = """
+body{font-family:Calibri,'Segoe UI',Arial,sans-serif;font-size:10.5pt;color:#111;margin:0;line-height:1.35}
+h1{font-size:20pt;margin:0 0 2px} h2{font-size:12pt;color:#1e3a8a;border-bottom:1px solid #94a3b8;
+margin:12px 0 4px;padding-bottom:2px;text-transform:uppercase;letter-spacing:.03em}
+h3{font-size:11pt;margin:8px 0 2px} p{margin:2px 0} ul{margin:2px 0 4px;padding-left:18px} li{margin:1px 0}
+a{color:#1e3a8a;text-decoration:none}
+"""
 
 
-def write_tracker(rows):
-    with _lock:
-        tmp = TRACKER.with_suffix(".tmp")
-        with tmp.open("w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore", restval="")
-            w.writeheader()
-            w.writerows(rows)
-        tmp.replace(TRACKER)
+def resume_html(md_text):
+    """Markdown resume -> printable HTML page (used to make the PDF)."""
+    import markdown
+    body = markdown.markdown(md_text, extensions=["extra", "sane_lists"])
+    return f"<!DOCTYPE html><html><head><meta charset='utf-8'><style>{RESUME_CSS}</style></head><body>{body}</body></html>"
 
 
-def update_tracker(jid, **fields):
-    """Change fields of one tracker row (by job id). Returns the updated row or None."""
-    with _lock:
-        rows = read_tracker()
-        for r in rows:
-            if r["id"] == jid:
-                r.update(fields)
-                write_tracker(rows)
-                return r
-    return None
-
-
-def known_urls():
-    return {r["url"] for r in read_tracker()}
-
-
-def add_to_tracker(job, status, score="", folder=""):
-    with _lock:
-        rows = [r for r in read_tracker() if r["url"] != job["url"]]  # re-tailoring replaces
-        rows.append({"date": datetime.now().strftime("%Y-%m-%d"), "status": status, "score": score,
-                     "title": job["title"], "company": job["company"],
-                     "location": job["location"], "source": job["source"], "url": job["url"],
-                     "folder": str(folder), "note": ""})
-        write_tracker(rows)
+def markdown_to_pdf(md_text, out_path):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.set_content(resume_html(md_text), wait_until="load")
+        page.pdf(path=str(out_path), format="A4", print_background=True,
+                 margin={"top": "14mm", "bottom": "14mm", "left": "14mm", "right": "14mm"})
+        browser.close()
+    return out_path
 
 
 def save_json(obj, path):
