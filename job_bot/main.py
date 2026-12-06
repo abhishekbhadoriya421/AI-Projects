@@ -95,7 +95,8 @@ def process_job(llm, cfg, resume, job, analysis, log=print):
     log("    writing cover letter...")
     letter, removed_l = agent.sanitize(agent.cover_letter(llm, resume, job, forbidden),
                                        resume, forbidden)
-    removed += removed_l
+    letter, made_up = agent.drop_unsupported_numbers(letter, resume, agent._job_text(job))
+    removed += removed_l + made_up
     if removed:
         log(f"    removed {len(removed)} unsupported item(s)")
     utils.save_json(check | {"kept_out_skills": forbidden, "auto_removed": removed},

@@ -74,17 +74,55 @@ def examples():
 
 
 _env = {}
+ENV_CACHE = Path(__file__).parent / "data" / "torch_env.json"
+STOP_FILE = Path(__file__).parent / "data" / "mini_model" / "STOP"
+PROBE = ("import json, torch; c = torch.cuda.is_available(); "
+         "print(json.dumps({'torch': True, 'cuda': c, 'gpu': torch.cuda.get_device_name(0) if c else None}))")
 
 
-def environment():
-    if not _env:
-        try:
-            import torch
-            _env.update(torch=True, cuda=torch.cuda.is_available(),
-                        gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None)
-        except ImportError:
-            _env.update(torch=False, cuda=False, gpu=None)
+def environment(refresh=False):
+    """Is PyTorch installed, and which GPU? Checked in a separate, short-lived process (importing torch
+    costs ~1 GB of RAM, which the server must not keep) and remembered in data/torch_env.json."""
+    if _env and not refresh:
+        return _env
+    if ENV_CACHE.exists() and not refresh:
+        _env.update(json.loads(ENV_CACHE.read_text(encoding="utf-8")))
+        return _env
+    import sys
+    exe = Path(sys.executable)
+    py = str(exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe)
+    try:
+        out = subprocess.run([py, "-c", PROBE], capture_output=True, text=True, timeout=300,
+                             creationflags=0x08000000)
+        env = json.loads(out.stdout.strip().splitlines()[-1]) if out.returncode == 0 else \
+            {"torch": False, "cuda": False, "gpu": None}
+    except Exception:  # noqa: BLE001
+        env = {"torch": False, "cuda": False, "gpu": None}
+    _env.clear()
+    _env.update(env)
+    ENV_CACHE.parent.mkdir(exist_ok=True)
+    ENV_CACHE.write_text(json.dumps(env), encoding="utf-8")
     return _env
+
+
+_probing = {"on": False}
+
+
+def environment_nowait():
+    """environment() without waiting: the first check (no cache yet) runs in the background."""
+    if _env or ENV_CACHE.exists():
+        return environment()
+    if not _probing["on"]:
+        _probing["on"] = True
+        import threading
+        threading.Thread(target=environment, daemon=True).start()
+    return {"torch": None, "cuda": None, "gpu": None, "checking": True}
+
+
+class FileStop:
+    """Stop signal for a training process: the server creates data/mini_model/STOP."""
+    def is_set(self):
+        return STOP_FILE.exists()
 
 
 def status(host):
@@ -95,7 +133,7 @@ def status(host):
         models = []
     return {"examples": n, "min_examples": MIN_EXAMPLES, "ready": n >= MIN_EXAMPLES,
             "base": BASE, "name": NAME, "installed": any(m.split(":")[0] == NAME for m in models),
-            "training": TRAINING["on"], "env": environment(), "runs": db.train_runs(5)}
+            "training": TRAINING["on"], "env": environment_nowait(), "runs": db.train_runs(5)}
 
 
 def unload_ollama(host, log):
@@ -355,3 +393,28 @@ def evaluate(host, model, rows):
 def prescreen(host, model, job):
     """Fast fit score from jobbot-mini (used only if you switched pre-screening on)."""
     return max(0, min(100, int(rate(host, model, job)["score"])))
+
+
+if __name__ == "__main__":
+    # The server runs training in its own process (python trainer.py train <host> <epochs>), so the
+    # ~1 GB of PyTorch is freed as soon as training ends. Stop: create data/mini_model/STOP.
+    import sys
+    if len(sys.argv) >= 4 and sys.argv[1] == "train":
+        for _s in (sys.stdout, sys.stderr):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            except (AttributeError, ValueError):
+                pass
+        STOP_FILE.unlink(missing_ok=True)
+        try:
+            train(sys.argv[2], lambda m: print(m, flush=True), FileStop(), int(sys.argv[3]))
+        except InterruptedError:
+            print("■ Stopped by you", flush=True)
+            sys.exit(2)
+        except Exception as e:  # noqa: BLE001
+            print(f"✖ Error: {e}", flush=True)
+            sys.exit(1)
+        finally:
+            STOP_FILE.unlink(missing_ok=True)
+    else:
+        print("usage: python trainer.py train <ollama host> <epochs>")

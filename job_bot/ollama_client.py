@@ -18,6 +18,15 @@ class OllamaError(RuntimeError):
     pass
 
 
+def _stop_check():
+    """The running background task's check(): raises when you cancel it (None outside workers)."""
+    try:
+        import jobqueue
+        return getattr(jobqueue.current, "check", None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _record(model, messages, answer, data, seconds, error, purpose):
     """Store the call. Never raises: recording must not break the work."""
     try:
@@ -31,11 +40,13 @@ def _record(model, messages, answer, data, seconds, error, purpose):
                                       getattr(cur, "label", None))
         except Exception:  # noqa: BLE001
             task_id = run_id = label = None
+        if error is not None and not str(error):
+            error = type(error).__name__                  # e.g. Cancelled (you cancelled the task)
         system = "\n\n".join(m["content"] for m in messages if m.get("role") == "system")
         prompt = "\n\n".join(f"[{m['role']}] {m['content']}" if len(messages) > 2 else m["content"]
                              for m in messages if m.get("role") != "system")
         ev_n, ev_d = data.get("eval_count"), data.get("eval_duration")
-        db.llm_call_add(task_id=task_id, run_id=run_id,
+        cid = db.llm_call_add(task_id=task_id, run_id=run_id,
                         purpose=(purpose or label or "AI call")[:120], model=model,
                         prompt_tokens=data.get("prompt_eval_count"), output_tokens=ev_n,
                         seconds=round(seconds, 2),
@@ -45,7 +56,7 @@ def _record(model, messages, answer, data, seconds, error, purpose):
         if task_id:
             jobqueue.emit("ai", f"AI · {purpose or 'call'}: {data.get('prompt_eval_count') or '?'} tokens in, "
                                 f"{ev_n or '?'} out, {seconds:.0f}s" + (f" · ERROR {error}" if error else ""),
-                          task=task_id, pool="ai", run=run_id)
+                          task=task_id, pool="ai", run=run_id, call=cid)
     except Exception:  # noqa: BLE001
         pass
 
@@ -82,13 +93,21 @@ class OllamaClient:
         return models
 
     # ---------- generation ----------
+    def _post(self, payload):
+        try:
+            return requests.post(f"{self.host}/api/chat", json=payload, timeout=self.timeout, stream=True)
+        except requests.RequestException as e:
+            raise OllamaError(f"Request to Ollama failed: {e}")
+
     def chat(self, messages, fmt=None, temperature=None, purpose=None):
         """messages: [{'role': 'system'|'user'|'assistant', 'content': str}]
-        fmt: None, 'json', or a JSON-schema dict (structured output)."""
+        fmt: None, 'json', or a JSON-schema dict (structured output).
+        The answer is streamed so that a background task you cancel stops within half a second:
+        closing the connection makes Ollama stop generating and frees the GPU for the next task."""
         payload = {
             "model": self.model,
             "messages": messages,
-            "stream": False,
+            "stream": True,
             "options": {
                 "num_ctx": self.num_ctx,
                 "temperature": self.temperature if temperature is None else temperature,
@@ -99,22 +118,44 @@ class OllamaClient:
             payload["format"] = fmt
         if self.think is not None:
             payload["think"] = self.think
-        t0, data, content, err = time.time(), {}, "", None
+        stop_check = _stop_check()                         # set while a background task is running
+        t0, data, parts, err = time.time(), {}, [], None
         try:
-            try:
-                r = requests.post(f"{self.host}/api/chat", json=payload, timeout=self.timeout)
-            except requests.RequestException as e:
-                raise OllamaError(f"Request to Ollama failed: {e}")
+            r = self._post(payload)
+            if r.status_code != 200 and "num_gpu" in payload["options"] and \
+                    re.search(r"out of memory|cuda|cudaMalloc|unable to allocate", r.text, re.I):
+                # the GPU is busy with something else: let Ollama split the model between GPU and CPU
+                r.close()
+                payload["options"].pop("num_gpu")
+                r = self._post(payload)
             if r.status_code != 200:
                 raise OllamaError(f"Ollama returned {r.status_code}: {r.text[:500]}")
-            data = r.json()
-            content = THINK_RE.sub("", data["message"]["content"], count=1).strip()
-            return content
-        except OllamaError as e:
+            last_check = time.time()
+            with r:
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    if chunk.get("error"):
+                        raise OllamaError(chunk["error"])
+                    parts.append(chunk.get("message", {}).get("content", ""))
+                    if chunk.get("done"):
+                        data = chunk
+                        break
+                    if stop_check and time.time() - last_check > 0.5:
+                        last_check = time.time()
+                        stop_check()                       # raises if you cancelled the task
+            if not data:
+                raise OllamaError("Ollama closed the connection before the answer was complete")
+            return THINK_RE.sub("", "".join(parts), count=1).strip()
+        except requests.RequestException as e:
+            err = OllamaError(f"Request to Ollama failed: {e}")
+            raise err from e
+        except BaseException as e:
             err = e
             raise
         finally:
-            _record(self.model, messages, content, data, time.time() - t0, err, purpose)
+            _record(self.model, messages, "".join(parts), data, time.time() - t0, err, purpose)
 
     def stream_chat(self, messages, model=None):
         """Yield text chunks as the model generates them (for the chat terminal)."""

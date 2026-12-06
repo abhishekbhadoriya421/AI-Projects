@@ -7,9 +7,14 @@ ollama:
   #   qwen3:4b-instruct -> fits fully on GPU, fast, no "thinking"  (ollama pull qwen3:4b-instruct)
   #   (plain qwen3:4b always "thinks" first: slow, and it breaks JSON output)
   model: qwen3:4b-instruct
-  num_ctx: 6144 # 6144 lets more of the model fit in the GTX 1650; 8192 spills to CPU
+  num_ctx: 6144 # room for the longest prompt (tailoring a resume to a long job post)
+  # 99 = put every layer on the GPU. Measured on the GTX 1650: the whole model + 6144 context is
+  # 3.25 GB (fits in 4 GB): ~28 tokens/s, ~45 s per job analysis. Without it Ollama kept 40% on
+  # the CPU (60% GPU): 3+ minutes per job and 1.5 GB more RAM. If the GPU is ever short of memory,
+  # JobBot automatically retries that request with Ollama's own GPU/CPU split.
+  num_gpu: 99
   temperature: 0.3
-  timeout: 900 # seconds per request (CPU offload can be slow)
+  timeout: 300 # seconds per request (a whole tailored resume takes ~1-2 min on the GPU)
   think: null # only for thinking models; leave null for instruct models
 
 profile:
@@ -59,6 +64,26 @@ server:
 
 schedule:
   auto_run_every_hours: 5   # search & analyse automatically every 5 hours (0 = off)
+
+# ---------------- Background work: Redis queue + parallel workers ----------------
+# The server starts Redis and the workers itself. Redis keeps only the queue in memory (nothing on
+# disk); every task, step, AI call and permission is stored in MySQL.
+redis:
+  host: 127.0.0.1
+  port: 6379
+  server_exe: ""   # empty = found automatically (winget install taizod1024.redis-windows-fork)
+
+workers:
+  # how many tasks of each kind run at the same time (also editable in the app: Live -> Workers)
+  threads: {net: 4, ai: 1, browser: 2, mail: 1}
+  console: true    # true = the workers get their own console window on the laptop, showing every step
+
+# What JobBot may do by itself (also in the app: More -> Permissions; every change is recorded).
+# Submitting an application or sending an email ALWAYS needs your approval in the app.
+permissions:
+  auto_search: true    # search job sites on the schedule above (only reads public listings)
+  auto_analyze: true   # let the AI (on this laptop) analyse new jobs a search finds
+  auto_tailor: true    # tailor resume + cover letter for the best matches (local files)
 
 # ---------------- Code editor + shell in the app (Code tab) ----------------
 # Lets you edit this project and run commands on the laptop from your phone.

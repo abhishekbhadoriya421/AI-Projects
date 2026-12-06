@@ -329,7 +329,7 @@ def set_paused(on, pool=None):
 
 def paused(pool=None):
     try:
-        return bool(r().exists(P + "paused")) or (pool and bool(r().exists(P + f"paused:{pool}")))
+        return bool(r().exists(P + "paused")) or bool(pool and r().exists(P + f"paused:{pool}"))
     except redis.RedisError:
         return True
 

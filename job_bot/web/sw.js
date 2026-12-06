@@ -1,6 +1,6 @@
 // Service worker: lets the phone install JobBot as an app and open it instantly.
 // The app shell is cached; API calls always go to the laptop (never cached).
-const CACHE = "jobbot-v3";
+const CACHE = "jobbot-v5";
 const SHELL = ["/", "/index.html", "/style.css", "/app.js", "/manifest.webmanifest",
                "/icons/icon-192.png", "/icons/icon-512.png"];
 

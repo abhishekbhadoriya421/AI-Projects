@@ -1183,12 +1183,18 @@ def db_status():
 
 
 @api.post("/db/setup")
-def db_setup(body: DbSetupIn):
+def db_setup(body: DbSetupIn, request: Request):
+    """First setup, or moving everything to another MySQL (it copies the current database first)."""
     try:
         imported = db.setup(body.user, body.password, body.host, body.port)
     except pymysql.err.OperationalError as e:
         raise HTTPException(400, f"MySQL login failed: {e.args[-1] if e.args else e}")
-    return {"ok": True, "imported": imported, "status": db.status()}
+    st = db.status()
+    db.approval_add("database", "granted", ref=f"{st.get('host')}/{st.get('database')}", via=via(request),
+                    info={"moved_from": imported.get("moved_from"), "carried_over": imported.get("carried_over")})
+    # the workers (own process) and the queue start again on the new database
+    threading.Thread(target=boot, daemon=True).start()
+    return {"ok": True, "imported": imported, "status": st}
 
 
 # ---------------- resume & settings ----------------
@@ -1353,29 +1359,66 @@ def mini_status():
     return trainer.status(c["ollama"]["host"]) | {"prescreen": c["matching"].get("prescreen_model") or ""}
 
 
+GPU_POOLS = ("ai", "browser")      # workers that use the AI on the GPU (forms: AI answers)
+
+
 @api.post("/mini/train")
 def mini_train(body: TrainIn):
     host = cfg()["ollama"]["host"]
     epochs = max(1, min(body.epochs, 6))
 
     def fn(log, stop, rid):
-        held = False
-        if jq.ok():                       # the GPU can't train and run the AI workers at once
-            jq.hold("ai", True, "Paused: the GPU is training jobbot-mini")
-            held = True
-            log("Pausing the AI workers while training (their current task finishes first)…")
-            for _ in range(900):
-                if not any(w.get("pool") == "ai" and w.get("state") == "busy" for w in jq.workers()):
-                    break
-                if stop.is_set():
-                    raise bot.Stopped()
-                time.sleep(1)
+        """Training runs in its own process: PyTorch (~1 GB of RAM) is freed when it ends."""
+        held, code = False, None
         try:
-            return trainer.train(host, log, stop, epochs)
+            if jq.ok():                   # the GPU can't train and run the AI at once (forms ask the AI too)
+                for pool in GPU_POOLS:
+                    jq.hold(pool, True, "Paused: the GPU is training jobbot-mini")
+                held = True
+                log("Pausing the AI and form workers while training (their current task finishes first)…")
+                for _ in range(900):
+                    if not any(w.get("pool") in GPU_POOLS and w.get("state") == "busy" for w in jq.workers()):
+                        break
+                    if stop.is_set():
+                        raise bot.Stopped()
+                    time.sleep(1)
+            trainer.TRAINING["on"] = True
+            trainer.STOP_FILE.unlink(missing_ok=True)
+            p = subprocess.Popen([services.python_exe(), str(ROOT / "trainer.py"), "train", host, str(epochs)],
+                                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 encoding="utf-8", errors="replace", creationflags=services.NO_WINDOW)
+
+            def watch_stop():
+                while p.poll() is None:
+                    if stop.is_set():     # ask it to stop after the current step, then insist
+                        trainer.STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+                        trainer.STOP_FILE.touch()
+                        for _ in range(120):
+                            if p.poll() is not None:
+                                return
+                            time.sleep(1)
+                        services.kill_tree(p.pid)
+                        return
+                    time.sleep(1)
+
+            threading.Thread(target=watch_stop, daemon=True).start()
+            for line in p.stdout:
+                log(line.rstrip())
+            code = p.wait()
         finally:
+            trainer.TRAINING["on"] = False
+            trainer.STOP_FILE.unlink(missing_ok=True)
             if held:
-                jq.hold("ai", False)
-                log("AI workers resumed")
+                for pool in GPU_POOLS:
+                    jq.hold(pool, False)
+                log("AI and form workers resumed")
+            if code not in (None, 0):     # a hard stop can leave the run marked as running
+                db.x("UPDATE train_runs SET state='stopped', finished=%s WHERE state='running'", (db.now(),))
+        if code == 2 or stop.is_set():
+            raise bot.Stopped()
+        if code != 0:
+            raise RuntimeError("Training failed: see the lines above")
+        return {"ok": True}
 
     return runner.start("train", f"Train {trainer.NAME}", fn)
 
@@ -1415,6 +1458,10 @@ def boot():
         jq.server_beat()
         gen = jq.new_generation()
         services.wait_old_workers(gen, boot_log)
+        for pool in jq.POOLS:                 # a hold from a server that stopped mid-training is stale
+            if jq.held(pool):
+                jq.hold(pool, False)
+                boot_log(f"Released a stale pause of the {pool} workers")
         if db.configured():
             jq.rebuild_queues(boot_log)
             pipeline.active_run()             # closes runs a crash left "running" with nothing to do
@@ -1562,5 +1609,4 @@ if __name__ == "__main__":
     print_banner(port)
     threading.Thread(target=boot, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
-    threading.Thread(target=trainer.environment, daemon=True).start()  # slow torch import, done early
     uvicorn.run(app, host=host, port=port, log_level="warning")

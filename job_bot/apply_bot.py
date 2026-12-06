@@ -355,7 +355,9 @@ def fill_form(page, prof, resume_pdf, cover_pdf, cover_text, ask_ai, prev):
                 put(label, val, src)
             elif f["required"]:
                 missing.append(label or f["name"])
-        except Exception:  # noqa: BLE001 - one odd field must not stop the rest
+        except Exception as e:  # noqa: BLE001 - one odd field must not stop the rest
+            if type(e).__name__ in ("Cancelled", "Interrupted"):
+                raise                                   # you cancelled (or the worker is stopping)
             if f["required"]:
                 missing.append(label or f["name"])
 
@@ -485,7 +487,12 @@ def apply_one(cfg, app, trace, check=lambda: None):
             return ""
         import main
         llm = llm or main.make_llm(cfg)
-        ans = agent.answer_question(llm, resume_md, main.job_from_row(row), question)
+        job = main.job_from_row(row)
+        ans, made_up = agent.drop_unsupported_numbers(agent.answer_question(llm, resume_md, job, question),
+                                                      resume_md, agent._job_text(job))
+        if made_up:
+            trace("honesty", f"Removed {len(made_up)} sentence(s) with a number that isn't in your resume",
+                  removed=made_up)
         trace("ai_answer", f"AI answered '{question[:80]}' from your resume" if ans else
               f"AI left '{question[:80]}' for you (not in your resume)", question=question, answer=ans)
         return ans
@@ -566,9 +573,21 @@ def submit_permission(app):
                  "ORDER BY id DESC LIMIT 1", (str(app["id"]),))
 
 
+NO_PERMISSION = ("No permission is recorded for this application. Cancel it, then apply again with the "
+                 "permission box ticked.")
+
+
+def blocked(app, ctx, why, state="needs_you"):
+    """Stop for a missing permission and leave the application where you see it (your inbox), never
+    stuck 'in progress'. Returns the exception to raise."""
+    import jobqueue as jq
+    db.app_update(app["id"], state=state, error=why, finished=db.now())
+    Trace(app["id"], ctx)("blocked", f"Stopped before doing anything: {why}")
+    return jq.NeedsPermission(why)
+
+
 def h_apply(ctx):
     """Worker handler. Checks your permission again before touching anything."""
-    import jobqueue as jq
     app = db.app_get(int(ctx.payload["app_id"]))
     if not app:
         return {"skipped": "application not found"}
@@ -576,8 +595,8 @@ def h_apply(ctx):
         ctx.step(f"Nothing to do: the application is {app['state']}")
         return {"skipped": app["state"]}
     if not permission_for(app):
-        raise jq.NeedsPermission("No permission is recorded for this application.")
+        raise blocked(app, ctx, NO_PERMISSION)
     if app["state"] == "submit" and app["mode"] == "review" and not submit_permission(app):
-        raise jq.NeedsPermission("You haven't approved submitting this form.")
+        raise blocked(app, ctx, "You haven't approved submitting this form: check it and tap Submit.", "review")
     trace = Trace(app["id"], ctx)
     return {"result": apply_one(ctx.cfg, app, trace, ctx.check)}

@@ -242,6 +242,60 @@ def sanitize(text, resume, forbidden):
     return clean, removed
 
 
+# ---------- numbers: the AI must not invent figures ("99.9% uptime", "50,000 users") ----------
+NUM_TOKEN = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s*(k\b|K\b|%|\+)?")
+# lines checked as a whole elsewhere or not claims: links, email addresses, phone numbers, a date line
+LEAVE_LINE = re.compile(r"https?://|www\.|\S@\S|(?:\+?\d[\s()-]{0,3}){10,}|"
+                        r"^\W*(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|[A-Za-z]+\.?\s+\d{1,2},?\s+\d{4}|"
+                        r"\d{1,2}\s+[A-Za-z]+\.?,?\s+\d{4})\W*$")
+
+
+def _num_forms(tok, suffix=""):
+    """'1,00,000' -> {'100000'}; '100K' -> {'100', '100000'}; '2.50' -> {'2.50', '2.5'}"""
+    n = tok.replace(",", "")
+    forms = {n}
+    try:
+        f = float(n)
+        forms.add(f"{f:g}")
+        if suffix.lower() == "k":
+            forms.add(f"{f * 1000:g}")
+    except ValueError:
+        pass
+    return forms
+
+
+def known_numbers(*texts):
+    have = set()
+    for t in texts:
+        for m in NUM_TOKEN.finditer(str(t or "")):
+            have |= _num_forms(m.group(1), m.group(2) or "")
+    return have
+
+
+def drop_unsupported_numbers(text, *sources):
+    """Remove sentences containing a number that appears in none of the sources (your resume, the
+    job posting...). Small models sometimes add impressive-sounding figures. Returns (text, removed)."""
+    have = known_numbers(*sources)
+
+    def made_up(s):
+        return [m.group(0).strip() for m in NUM_TOKEN.finditer(s)
+                if not _num_forms(m.group(1), m.group(2) or "") & have]
+
+    out, removed = [], []
+    for line in (text or "").splitlines():
+        if not line.strip() or LEAVE_LINE.search(line) or not made_up(line):
+            out.append(line)
+            continue
+        m = re.match(r"^(\s*(?:[-*•]\s+)?(?:\*\*[^*]+\*\*:?\s*)?)(.*)$", line)
+        prefix, body = m.group(1), m.group(2)
+        sents = re.split(r"(?<=[.!?])\s+", body)
+        keep = [x for x in sents if not made_up(x)]
+        removed += [x.strip() for x in sents if made_up(x)]
+        if keep:
+            out.append(prefix + " ".join(keep))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip(), removed
+
+
 def tailor_resume(llm, resume, job, analysis, forbidden=()):
     system = (
         "You are an expert resume writer. Rewrite the candidate's resume so it targets the job "

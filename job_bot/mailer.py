@@ -91,6 +91,18 @@ def content_hash(e):
 EMAIL_SCHEMA = {"type": "object", "properties": {"subject": {"type": "string"}, "body": {"type": "string"}},
                 "required": ["subject", "body"]}
 PLACEHOLDER = re.compile(r"\[(your |candidate'?s? )?(name|phone|email|number|linkedin)[^\]]*\]", re.I)
+# "Subject: ..." / "To: ..." lines the AI sometimes repeats at the top of the body (also **Subject:**)
+HEADER_LINE = re.compile(r"^\s*[*_]*\s*(subject|to|from|cc|bcc)\s*[*_]*\s*:\s*[*_]*\s*(.*?)\s*[*_]*\s*$", re.I)
+
+
+def strip_headers(body):
+    """Remove header lines from the top of the body; returns (body, {"subject": ...})."""
+    lines, found = body.splitlines(), {}
+    while lines and (not lines[0].strip() or HEADER_LINE.match(lines[0])):
+        m = HEADER_LINE.match(lines.pop(0))
+        if m:
+            found[m.group(1).lower()] = m.group(2)
+    return "\n".join(lines).strip(), found
 
 
 def write_draft(cfg, row, prof, resume, cover_text, llm):
@@ -107,11 +119,16 @@ def write_draft(cfg, row, prof, resume, cover_text, llm):
             f"{prof.get('linkedin', '')}\n\nRESUME:\n{resume}\n\nCOVER LETTER (reference):\n{cover_text[:1500]}")
     out = llm.ask_json(system, user, schema=EMAIL_SCHEMA, purpose="write application email")
     forbidden = agent.forbidden_terms(resume, a)
-    body, removed = agent.sanitize(out.get("body", "").strip(), resume, forbidden)
+    body, head = strip_headers(out.get("body", "").strip())
+    body, removed = agent.sanitize(body, resume, forbidden)
+    body, made_up = agent.drop_unsupported_numbers(body, resume, agent._job_text(utils_job(row)),
+                                                   prof.get("phone", ""), prof.get("linkedin", ""),
+                                                   cfg["profile"].get("years_experience", ""))
+    removed += made_up
     fill = {"name": name, "phone": prof.get("phone", ""), "email": prof.get("email", ""),
             "number": prof.get("phone", ""), "linkedin": prof.get("linkedin", "")}
     body = PLACEHOLDER.sub(lambda m: fill.get(m.group(2).lower(), m.group(0)), body)
-    subject = (out.get("subject") or f"Application: {row['title']} - {name}").strip()[:300]
+    subject = (out.get("subject") or head.get("subject") or f"Application: {row['title']} - {name}").strip()[:300]
     return subject, body, removed
 
 
@@ -122,13 +139,12 @@ def utils_job(row):
 
 def h_draft(ctx):
     """Worker handler: write the email (never sends)."""
-    import jobqueue as jq
     import main
     app = db.app_get(int(ctx.payload["app_id"]))
     if not app or app["state"] in ("cancelled", "submitted"):
         return {"skipped": "application cancelled or done"}
     if not apply_bot.permission_for(app):
-        raise jq.NeedsPermission("No permission is recorded for this application.")
+        raise apply_bot.blocked(app, ctx, apply_bot.NO_PERMISSION)
     row = db.get_job(app["job_id"])
     trace = apply_bot.Trace(app["id"], ctx)
     last = db.q1("SELECT to_addr FROM emails WHERE app_id=%s ORDER BY id DESC LIMIT 1", (app["id"],))
@@ -145,7 +161,8 @@ def h_draft(ctx):
     trace("draft", "The AI is writing the email from your resume and the job posting")
     subject, body, removed = write_draft(cfg, row, prof, resume, cover_text, main.make_llm(cfg))
     if removed:
-        trace("honesty", f"Removed {len(removed)} sentence(s) mentioning skills you don't have", removed=removed)
+        trace("honesty", f"Removed {len(removed)} sentence(s) your resume doesn't back up (a skill you don't "
+                         "list, or a number the AI made up)", removed=removed)
     person = utils.slug(prof.get("full_name") or "Resume", 30)
     att = [{"name": f"{person}_Resume.pdf", "path": str(pdf)}]
     if load().get("attach_cover_letter"):
@@ -282,7 +299,16 @@ def h_send(ctx):
     if not appr or appr["decision"] != "granted" or appr["content_hash"] != e["approved_hash"]:
         raise jq.NeedsPermission("No matching approval found for this email.")
     if content_hash(e) != e["approved_hash"]:
-        db.email_update(eid, state="draft", approved_hash=None, approval_id=None)
+        # someone/something changed the text, recipient or attachment after you approved it: not sent
+        db.email_update(eid, state="draft", approved_hash=None, approval_id=None,
+                        error="Changed after you approved it: check it and approve again.")
+        db.approval_add("send_email", "revoked", ref=eid, via="JobBot (safety check)",
+                        info={"why": "the email changed after you approved it (fingerprint mismatch)",
+                              "approved": e["approved_hash"][:12], "now": content_hash(e)[:12]})
+        if e.get("app_id"):
+            db.app_update(e["app_id"], state="email_review")
+            apply_bot.Trace(e["app_id"], ctx)("blocked", "Not sent: the email changed after you approved it "
+                                                       "(fingerprint mismatch). Check it and approve again.")
         raise jq.NeedsPermission("The email changed after you approved it: approve it again.")
     s = load()
     if not configured(s):

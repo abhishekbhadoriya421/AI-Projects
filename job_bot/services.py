@@ -21,6 +21,7 @@ import jobqueue as jq
 ROOT = Path(__file__).parent
 LOGS = ROOT / "data" / "logs"
 DETACHED, NEW_GROUP, NEW_CONSOLE, NO_WINDOW, BREAKAWAY = 0x8, 0x200, 0x10, 0x08000000, 0x01000000
+CLOSED = 0xC000013A                       # exit code when a console window is closed (or Ctrl+C)
 
 _lock = threading.Lock()
 _proc = {"p": None, "gen": None, "restarts": []}
@@ -82,9 +83,10 @@ def python_exe():
     return str(exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe)
 
 
-def start_workers(cfg, gen, log=print):
+def start_workers(cfg, gen, log=print, console=None):
     with _lock:
-        console = bool((cfg.get("workers") or {}).get("console", True))
+        if console is None:
+            console = bool((cfg.get("workers") or {}).get("console", True)) and not _proc.get("window_closed")
         cmd = [python_exe(), str(ROOT / "worker.py"), "--managed", "--gen", gen]
         if console:
             p = _popen(cmd, NEW_CONSOLE, cwd=ROOT)
@@ -128,7 +130,7 @@ def restart_workers(cfg, log=print):
     p = _proc.get("p")
     if p and p.poll() is None:
         kill_tree(p.pid)
-    _proc.update(restarts=[], gave_up=False)
+    _proc.update(restarts=[], gave_up=False, window_closed=False)
     jq.rebuild_queues(log)
     return start_workers(cfg, gen, log)
 
@@ -138,6 +140,15 @@ def watch_workers(cfg, log=print):
     if its console window was closed)."""
     p = _proc.get("p")
     if not p or p.poll() is None or _proc.get("gen") != jq.generation() or _proc.get("gave_up"):
+        return
+    if p.returncode in (CLOSED, CLOSED - 2 ** 32):
+        # you closed the worker window: keep working, but hidden, instead of popping it up again
+        _proc["window_closed"] = True
+        msg = ("You closed the workers' window: they keep running in the background (log: data/logs/worker.log). "
+               "To see the window again: Live → Workers → Save & restart.")
+        log(msg)
+        jq.emit("control", msg)
+        start_workers(cfg, _proc["gen"], log, console=False)
         return
     now = time.time()
     _proc["restarts"] = [t for t in _proc["restarts"] if now - t < 600]

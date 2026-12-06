@@ -152,10 +152,17 @@ def connect(**s):
 
 
 _local = threading.local()
+_switch = {"gen": 0}         # +1 when setup() switches to another database: every thread reconnects
 
 
 def conn():
     c = getattr(_local, "c", None)
+    if c is not None and getattr(_local, "gen", None) != _switch["gen"]:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+        c = _local.c = None
     if c is not None:
         try:
             c.ping(reconnect=True)
@@ -163,6 +170,7 @@ def conn():
         except pymysql.Error:
             _local.c = None
     _local.c = connect(**_settings())
+    _local.gen = _switch["gen"]
     return _local.c
 
 
@@ -207,6 +215,18 @@ def _j(v):
 def setup(admin_user, admin_password, host="127.0.0.1", port=3306, database="jobbot"):
     """Create the database + a dedicated user, save its login, create tables, import old data."""
     admin = connect(host=host, port=port, user=admin_user, password=admin_password)
+    moved_from = None
+    if configured():                          # moving: copy everything from the current database first
+        try:
+            cur_s = _settings()
+            local = ("127.0.0.1", "localhost")
+            same_host = (cur_s.get("host") in local and host in local) or cur_s.get("host") == host
+            same = same_host and int(cur_s.get("port", 3306)) == int(port) and cur_s.get("database") == database
+            if not same:
+                export_all()
+                moved_from = f"{cur_s.get('host')}:{cur_s.get('port')}/{cur_s.get('database')}"
+        except Exception:  # noqa: BLE001 - the old database is gone: the last saved copy is used
+            pass
     pw = secrets.token_urlsafe(18)
     with admin.cursor() as cur:
         cur.execute(f"CREATE DATABASE IF NOT EXISTS `{database}` CHARACTER SET utf8mb4")
@@ -219,16 +239,21 @@ def setup(admin_user, admin_password, host="127.0.0.1", port=3306, database="job
     connect(**s).close()                      # prove the new login works before saving it
     DB_FILE.parent.mkdir(exist_ok=True)
     DB_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
-    _local.c = None
+    _switch["gen"] += 1                       # every thread of this process reconnects to the new database
     init()
-    carried = {}
-    if CARRY_FILE.exists() and not q1("SELECT id FROM jobs LIMIT 1"):
-        carried = import_all(CARRY_FILE)
-        CARRY_FILE.rename(CARRY_FILE.with_name("carry_over.imported.json"))
+    carried, kept = {}, False
+    if CARRY_FILE.exists():
+        if not q1("SELECT id FROM jobs LIMIT 1"):
+            carried = import_all(CARRY_FILE)
+            CARRY_FILE.replace(CARRY_FILE.with_name("carry_over.imported.json"))
+            init()                            # permission records etc. for the imported rows
+        else:
+            kept = True                       # that database already has jobs: don't mix, keep the copy
     out = import_legacy()                     # no-op when the carry-over already filled the tables
     if carried:
         out.update(jobs=carried.get("jobs", 0), feedback=carried.get("feedback", 0),
                    lessons=carried.get("lessons", 0), carried_over=carried)
+    out.update(moved_from=moved_from, copy_not_imported=str(CARRY_FILE) if kept else None)
     return out
 
 
@@ -240,19 +265,44 @@ def init():
     for table, col, ddl in MIGRATIONS:
         if (table, col) not in have:
             x(f"ALTER TABLE `{table}` ADD COLUMN `{col}` {ddl}")
+    # applications approved in the app before permissions were recorded: record that approval
+    for a in q("SELECT id, job_id, mode, approved_at FROM applications WHERE approval_id IS NULL"):
+        aid = approval_add("apply", "granted", ref=a["job_id"], via="app (before permission records)",
+                           info={"app_id": a["id"], "mode": a["mode"], "method": "form",
+                                 "note": "You ticked the permission box in the app on this date."})
+        x("UPDATE approvals SET ts=%s WHERE id=%s", (a["approved_at"], aid))
+        x("UPDATE applications SET approval_id=%s, trace=COALESCE(trace, JSON_ARRAY()) WHERE id=%s", (aid, a["id"]))
+    # applications left "in progress" with no background task (e.g. an older version was running): show them
+    for a in q("SELECT id FROM applications WHERE state IN ('queued','filling','submit','submitting','drafting',"
+               "'sending')"):
+        busy = q1("SELECT id FROM tasks WHERE ref=%s AND kind IN ('apply','draft_email') AND state IN "
+                  "('queued','running') LIMIT 1", (str(a["id"]),)) or q1(
+            "SELECT t.id FROM tasks t JOIN emails e ON t.ref=CAST(e.id AS CHAR) WHERE e.app_id=%s AND "
+            "t.kind='send_email' AND t.state IN ('queued','running') LIMIT 1", (a["id"],))
+        if not busy:
+            x("UPDATE applications SET state='needs_you', error=%s WHERE id=%s",
+              ("Stopped before it finished (JobBot was restarted or updated): check it, then tap Retry.", a["id"]))
 
 
 def status():
     if not configured():
-        return {"configured": False, "ok": False}
+        return {"configured": False, "ok": False, "saved_copy": _copy_info()}
     try:
         s = _settings()
         counts = {t: q1(f"SELECT COUNT(*) n FROM {t}")["n"]
                   for t in ("jobs", "runs", "logs", "applications", "feedback", "lessons")}
         return {"configured": True, "ok": True, "database": s.get("database"),
-                "host": f"{s.get('host')}:{s.get('port')}", "counts": counts}
+                "host": f"{s.get('host')}:{s.get('port')}", "counts": counts, "saved_copy": _copy_info()}
     except Exception as e:  # noqa: BLE001
-        return {"configured": True, "ok": False, "error": str(e)[:300]}
+        return {"configured": True, "ok": False, "error": str(e)[:300], "saved_copy": _copy_info()}
+
+
+def _copy_info():
+    """data/carry_over.json: a saved copy of all your data, imported by the next setup."""
+    if not CARRY_FILE.exists():
+        return None
+    return {"file": CARRY_FILE.name, "saved": datetime.fromtimestamp(CARRY_FILE.stat().st_mtime)
+            .strftime("%Y-%m-%d %H:%M"), "kb": CARRY_FILE.stat().st_size // 1024}
 
 
 # ---------------- jobs ----------------
@@ -592,7 +642,8 @@ def llm_call_get(cid):
 
 def llm_stats(hours=24):
     return q1("SELECT COUNT(*) calls, COALESCE(SUM(seconds),0) seconds, COALESCE(AVG(seconds),0) avg_s, "
-              "COALESCE(AVG(tok_s),0) avg_tok_s, SUM(error IS NOT NULL) errors FROM llm_calls "
+              "COALESCE(AVG(tok_s),0) avg_tok_s, SUM(error IS NOT NULL AND error <> 'Cancelled') errors, "
+              "SUM(error = 'Cancelled') cancelled FROM llm_calls "
               "WHERE ts >= %s", (now() - timedelta(hours=hours),))
 
 
@@ -623,7 +674,7 @@ def email_create(job_id, app_id, to_addr, subject, body, attachments):
 
 
 def email_get(eid):
-    return q1("SELECT * FROM emails WHERE id=%s", (eid,))
+    return q1("SELECT e.*, j.title, j.company FROM emails e LEFT JOIN jobs j ON j.id=e.job_id WHERE e.id=%s", (eid,))
 
 
 def email_update(eid, **f):

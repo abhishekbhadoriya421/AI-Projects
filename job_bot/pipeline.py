@@ -312,6 +312,8 @@ def h_digest(ctx):
         import skills
         skills.daily_report(cfg, bot.make_llm(cfg), ctx.step)
     except Exception as e:  # noqa: BLE001 - the report is a bonus
+        if isinstance(e, (jq.Cancelled, jq.Interrupted)):
+            raise
         ctx.step(f"(skills report skipped: {e})")
     return digest
 

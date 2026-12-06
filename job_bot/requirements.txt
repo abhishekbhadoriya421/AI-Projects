@@ -10,4 +10,5 @@ pymysql
 cryptography
 markdown
 playwright        # then once: python -m playwright install chromium
+redis             # client for the work queue (the Redis server: winget install taizod1024.redis-windows-fork)
 # optional, for Indeed/LinkedIn/Naukri:  python-jobspy

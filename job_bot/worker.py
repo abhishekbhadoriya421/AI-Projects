@@ -180,6 +180,7 @@ def run_task(t, name, hb, stop, table):
     tid, label = t["id"], t["label"]
     ctx = Ctx(t, name, hb, stop)
     jq.current.task_id, jq.current.run_id, jq.current.label = tid, t.get("run_id"), label
+    jq.current.check = ctx.check                  # AI calls check it every half second while generating
     hb.set(state="busy", task=tid, label=label, step="")
     ev = jq.emit("start", label, task=tid, pool=t["pool"], worker=name, run=t.get("run_id"), task_kind=t["kind"])
     if ev:
@@ -189,6 +190,11 @@ def run_task(t, name, hb, stop, table):
         db.task_update(tid, state="done", result=res if isinstance(res, dict) else {"result": res},
                        finished=db.now())
         kind, text = "done", f"{label} ({time.time() - ctx.t0:.0f}s)"
+        try:
+            if jq.r().exists(P + f"cancel:{tid}"):    # be honest: the work was already finished
+                text = f"Finished before your cancel reached it (the result is saved): {label}"
+        except redis.RedisError:
+            pass
     except jq.Cancelled:
         db.task_update(tid, state="cancelled", finished=db.now(), error="Cancelled")
         kind, text = "cancel", f"Cancelled: {label}"
@@ -214,7 +220,7 @@ def run_task(t, name, hb, stop, table):
             pass
         kind, text = "failed", f"{label}: {type(e).__name__}: {e}"
     finally:
-        jq.current.task_id = jq.current.run_id = jq.current.label = None
+        jq.current.task_id = jq.current.run_id = jq.current.label = jq.current.check = None
         try:
             jq.r().delete(P + f"cancel:{tid}")
         except redis.RedisError:
@@ -246,6 +252,12 @@ def work(pool, name, stop, gen, table):
             continue
         if not tid:
             continue
+        try:
+            if jq.paused(pool) or jq.held(pool):          # you paused while we were waiting: put it back, untouched
+                rr.lmove(P + f"p:{name}", P + f"q:{pool}", "LEFT", "RIGHT")
+                continue
+        except redis.RedisError:
+            continue                                      # the reaper re-queues it
         try:
             t = db.task_get(int(tid))
             if not t or not db.task_claim(int(tid), name):
