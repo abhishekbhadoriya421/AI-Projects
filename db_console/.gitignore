@@ -1,0 +1,4 @@
+# access token and query history: never commit
+config.json
+data/
+__pycache__/

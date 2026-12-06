@@ -47,10 +47,17 @@ def load_cfg():
     return cfg
 
 
+def llm_options(cfg):
+    """Extra Ollama options. num_gpu: how many layers go on the GPU (99 = all of them)."""
+    o = cfg["ollama"]
+    return {"num_gpu": int(o["num_gpu"])} if o.get("num_gpu") not in (None, "", "auto") else {}
+
+
 def make_llm(cfg, model=None):
     o = cfg["ollama"]
     llm = OllamaClient(o["host"], model or o["model"], o.get("num_ctx", 8192),
-                       o.get("temperature", 0.3), o.get("timeout", 900), o.get("think"))
+                       o.get("temperature", 0.3), o.get("timeout", 900), o.get("think"),
+                       options=llm_options(cfg))
     llm.check()
     return llm
 

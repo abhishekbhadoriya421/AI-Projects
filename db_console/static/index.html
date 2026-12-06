@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1720">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>DB Console</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<style>
+  :root {
+    --bg: #0f1720; --panel: #17212c; --panel2: #1e2a37; --line: #2a3847;
+    --text: #e6edf3; --muted: #8b9bab; --accent: #4fa3ff; --ok: #3fb97f; --warn: #e5a83b; --bad: #ef6461;
+    --mono: ui-monospace, "SF Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line);
+    padding: 10px 14px calc(10px) ; display: flex; align-items: center; gap: 10px; }
+  header h1 { font-size: 17px; margin: 0; flex: 1; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  main { padding: 12px 12px 90px; max-width: 1100px; margin: 0 auto; }
+  nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 6; display: flex; background: var(--panel);
+    border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+  nav button { flex: 1; background: none; border: 0; color: var(--muted); padding: 10px 0 12px; font-size: 12px; }
+  nav button b { display: block; font-size: 19px; line-height: 1.2; font-weight: 400; }
+  nav button.on { color: var(--accent); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 8px; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px; }
+  .tile .n { font-size: 24px; font-weight: 600; }
+  .tile .l { font-size: 12px; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 13px; color: var(--text); }
+  button.chip { cursor: pointer; }
+  .chip b { font-weight: 600; margin-left: 4px; }
+  .list .item { padding: 9px 0; border-top: 1px solid var(--line); }
+  .list .item:first-child { border-top: 0; }
+  .item .t { font-weight: 500; }
+  .item .m { color: var(--muted); font-size: 12px; }
+  .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 6px; background: var(--panel2); border: 1px solid var(--line); }
+  .s-submitted, .s-applied, .s-done, .s-ok, .s-offer, .s-interview { color: var(--ok); border-color: #2c5f47; }
+  .s-queued, .s-filling, .s-review, .s-submit, .s-submitting, .s-running, .s-ready { color: var(--accent); border-color: #2b4a6b; }
+  .s-needs_you, .s-warn, .s-warning, .s-scored { color: var(--warn); border-color: #6b5426; }
+  .s-failed, .s-error, .s-rejected, .s-cancelled { color: var(--bad); border-color: #6b3332; }
+  input, textarea, select { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px; font: inherit; }
+  textarea { font-family: var(--mono); font-size: 14px; min-height: 130px; resize: vertical; }
+  .btn { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 10px 16px; font: inherit; font-weight: 600; }
+  .btn.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--line); font-weight: 500; }
+  .btn.danger { background: var(--bad); }
+  .btn:disabled { opacity: .5; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .grow { flex: 1; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .err { background: #3a1d1f; border: 1px solid #6b3332; color: #ffb4b0; border-radius: 10px; padding: 10px; margin: 10px 0; white-space: pre-wrap; }
+  .scroll { overflow: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line); border-radius: 10px; max-height: 65vh; }
+  table { border-collapse: collapse; font-size: 13px; min-width: 100%; }
+  th, td { padding: 7px 9px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  th { position: sticky; top: 0; background: var(--panel2); font-weight: 600; cursor: pointer; z-index: 1; }
+  td.null { color: var(--muted); font-style: italic; }
+  tbody tr:active { background: var(--panel2); }
+  .tables .item { display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+  .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 8px; }
+  .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 10; display: none; }
+  .sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 85vh; overflow: auto; background: var(--panel);
+    border-radius: 16px 16px 0 0; border-top: 1px solid var(--line); padding: 14px 14px calc(20px + env(safe-area-inset-bottom)); z-index: 11; display: none; }
+  .sheet.on, .sheet-bg.on { display: block; }
+  .kv { border-top: 1px solid var(--line); padding: 8px 0; }
+  .kv .k { font-size: 12px; color: var(--muted); }
+  .kv .v { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 13px; }
+  pre { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; margin: 0; }
+  .login { max-width: 420px; margin: 15vh auto; }
+  .hidden { display: none !important; }
+  @media (min-width: 760px) { .tiles { grid-template-columns: repeat(6, 1fr); } .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>DB Console <div class="sub" id="dbinfo">connecting…</div></h1>
+  <button class="btn small hidden" id="install">Install</button>
+  <button class="btn ghost small" id="refresh" title="Refresh">↻</button>
+</header>
+
+<main>
+  <div id="login" class="login card hidden">
+    <h2>Access token</h2>
+    <p class="muted small">Paste the token printed by <code>python server.py</code> on the laptop (or open the full link once).</p>
+    <input id="tokenIn" placeholder="token" autocomplete="off">
+    <div style="height:10px"></div>
+    <button class="btn" id="saveToken">Unlock</button>
+  </div>
+
+  <div id="error" class="err hidden"></div>
+
+  <!-- Activity -->
+  <section id="v-activity" class="hidden">
+    <div class="tiles" id="tiles"></div>
+    <div class="row small muted" style="margin:-4px 0 10px"><label class="row" style="gap:6px"><input type="checkbox" id="auto" style="width:auto" checked> Auto-refresh every 15 s</label><span class="grow"></span><span id="updated"></span></div>
+    <div class="two">
+      <div class="card"><h2>Application queue</h2><div id="queue" class="chips"></div><div id="pending" class="list" style="margin-top:8px"></div></div>
+      <div class="card"><h2>Jobs by status</h2><div id="jobstat" class="chips"></div><h2 style="margin-top:14px">Recent runs</h2><div id="runs" class="list"></div></div>
+    </div>
+    <div class="two">
+      <div class="card"><h2>Job events</h2><div id="events" class="list"></div></div>
+      <div class="card"><h2>Bot log</h2><div id="logs" class="list"></div></div>
+    </div>
+  </section>
+
+  <!-- Tables -->
+  <section id="v-tables" class="hidden">
+    <div id="tableList" class="card list tables"></div>
+    <div id="tableView" class="hidden">
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn ghost" id="backTables">←</button>
+        <div class="grow"><b id="tvName"></b> <span class="muted small" id="tvCount"></span></div>
+        <button class="btn ghost small" id="tvSchema">Schema</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <input id="tvSearch" placeholder="Search all columns…" class="grow">
+      </div>
+      <div class="scroll"><table id="tvTable"></table></div>
+      <div class="pager">
+        <button class="btn ghost" id="tvPrev">‹ Prev</button>
+        <span class="muted small" id="tvPage"></span>
+        <button class="btn ghost" id="tvNext">Next ›</button>
+      </div>
+      <p class="muted small">Tap a column name to sort, tap a row to see every field in full.</p>
+    </div>
+  </section>
+
+  <!-- SQL -->
+  <section id="v-sql" class="hidden">
+    <div class="card">
+      <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="SELECT * FROM jobs ORDER BY updated_at DESC LIMIT 20"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="btn" id="runSql">Run</button>
+        <button class="btn ghost" id="clearSql">Clear</button>
+        <span class="grow"></span>
+        <span class="muted small" id="sqlMeta"></span>
+      </div>
+      <h2 style="margin-top:14px">Quick queries</h2>
+      <div class="chips" id="snippets"></div>
+    </div>
+    <div id="sqlResult"></div>
+  </section>
+
+  <!-- History -->
+  <section id="v-history" class="hidden">
+    <div class="card"><h2>Queries run from this console</h2><div id="history" class="list"></div></div>
+  </section>
+</main>
+
+<nav>
+  <button data-v="activity"><b>◉</b>Activity</button>
+  <button data-v="tables"><b>▦</b>Tables</button>
+  <button data-v="sql"><b>⌘</b>SQL</button>
+  <button data-v="history"><b>↺</b>History</button>
+</nav>
+
+<div class="sheet-bg" id="sheetBg"></div>
+<div class="sheet" id="sheet"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const badge = (s) => `<span class="badge s-${esc(String(s).toLowerCase())}">${esc(s)}</span>`;
+
+// token: from ?t= once, then remembered on this phone
+const url = new URL(location.href);
+if (url.searchParams.get("t")) {
+  localStorage.setItem("dbc_token", url.searchParams.get("t"));
+  history.replaceState(null, "", location.pathname);
+}
+let token = localStorage.getItem("dbc_token") || "";
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "Content-Type": "application/json", "X-Token": token, ...(opts.headers || {}) } });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { showLogin(); throw new Error(data.detail || "Unauthorized"); }
+  if (!res.ok) { const e = new Error(data.detail || res.statusText); e.status = res.status; e.data = data; throw e; }
+  return data;
+}
+function showError(e) { const box = $("#error"); if (!e) { box.classList.add("hidden"); return; } box.textContent = e.message || e; box.classList.remove("hidden"); }
+function showLogin() { $("#login").classList.remove("hidden"); document.querySelectorAll("section").forEach((s) => s.classList.add("hidden")); }
+$("#saveToken").onclick = () => { token = $("#tokenIn").value.trim(); localStorage.setItem("dbc_token", token); $("#login").classList.add("hidden"); start(); };
+
+// ---------- navigation ----------
+let view = localStorage.getItem("dbc_view") || "activity";
+function go(v) {
+  view = v; localStorage.setItem("dbc_view", v); showError(null);
+  document.querySelectorAll("section").forEach((s) => s.classList.toggle("hidden", s.id !== "v-" + v));
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
+  ({ activity: loadActivity, tables: loadTables, sql: () => {}, history: loadHistory })[v]();
+}
+document.querySelectorAll("nav button").forEach((b) => (b.onclick = () => go(b.dataset.v)));
+$("#refresh").onclick = () => (view === "tables" && current ? loadRows() : go(view));
+
+// ---------- activity ----------
+async function loadActivity() {
+  try {
+    const a = await api("/api/activity");
+    const q = Object.fromEntries(a.queue.map((r) => [r.state, r.n]));
+    const pendingN = ["queued", "filling", "review", "submit", "submitting"].reduce((s, k) => s + (q[k] || 0), 0);
+    const tiles = [["Pending", pendingN], ["Needs you", q.needs_you || 0], ["Submitted", q.submitted || 0],
+      ["Found today", a.today.found ?? 0], ["Sent today", a.today.submitted ?? 0], ["Events today", a.today.events ?? 0]];
+    $("#tiles").innerHTML = tiles.map(([l, n]) => `<div class="tile"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`).join("");
+    $("#queue").innerHTML = a.queue.map((r) => `<span class="chip">${badge(r.state)}<b>${r.n}</b></span>`).join("") || '<span class="muted small">empty</span>';
+    $("#pending").innerHTML = a.pending.map((p) => `<div class="item"><div class="t">#${p.id} ${esc(p.title)} <span class="muted">@ ${esc(p.company)}</span></div>
+      <div class="m">${badge(p.state)} ${esc(p.mode)} · approved ${esc(p.approved_at)}${p.error ? " · " + esc(p.error) : ""}</div></div>`).join("") || '<div class="muted small">Nothing pending.</div>';
+    $("#jobstat").innerHTML = a.jobs.map((r) => `<span class="chip">${badge(r.status)}<b>${r.n}</b></span>`).join("") || '<span class="muted small">no jobs</span>';
+    $("#runs").innerHTML = a.runs.map((r) => `<div class="item"><div class="t">${esc(r.label || r.kind)}</div>
+      <div class="m">${badge(r.state)} #${r.id} · ${esc(r.started)}${r.finished ? " → " + esc(r.finished.slice(11)) : ""}</div></div>`).join("") || '<div class="muted small">No runs yet.</div>';
+    $("#events").innerHTML = a.events.map((e) => `<div class="item"><div class="t">${badge(e.event)} ${esc(e.title || "")} <span class="muted">${e.company ? "@ " + esc(e.company) : ""}</span></div>
+      <div class="m">${esc(e.ts)}${e.detail ? " · " + esc(e.detail) : ""}</div></div>`).join("") || '<div class="muted small">No events.</div>';
+    $("#logs").innerHTML = a.logs.map((l) => `<div class="item"><pre>${esc(l.message)}</pre>
+      <div class="m">${badge(l.level)} ${esc(l.ts)}${l.run_id ? " · run #" + l.run_id : ""}</div></div>`).join("") || '<div class="muted small">No log lines.</div>';
+    $("#updated").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (e) { showError(e); }
+}
+setInterval(() => { if (view === "activity" && $("#auto").checked && !document.hidden) loadActivity(); }, 15000);
+
+// ---------- tables ----------
+let current = null, state = { page: 1, sort: "", dir: "desc", q: "" }, lastRows = null;
+async function loadTables() {
+  $("#tableView").classList.add("hidden"); $("#tableList").classList.remove("hidden"); current = null;
+  try {
+    const t = await api("/api/tables");
+    $("#tableList").innerHTML = t.map((x) => `<div class="item" data-t="${esc(x.name)}"><span class="t">${esc(x.name)}</span><span class="chip">${x.rows} rows</span></div>`).join("");
+    document.querySelectorAll("#tableList .item").forEach((el) => (el.onclick = () => openTable(el.dataset.t)));
+  } catch (e) { showError(e); }
+}
+function openTable(name) {
+  current = name; state = { page: 1, sort: "", dir: "desc", q: "" }; $("#tvSearch").value = "";
+  $("#tableList").classList.add("hidden"); $("#tableView").classList.remove("hidden"); loadRows();
+}
+async function loadRows() {
+  try {
+    const p = new URLSearchParams({ page: state.page, size: 25, sort: state.sort, dir: state.dir, q: state.q });
+    const d = await api(`/api/tables/${encodeURIComponent(current)}?${p}`);
+    lastRows = d; state.sort = d.sort; state.dir = d.dir;
+    $("#tvName").textContent = current;
+    $("#tvCount").textContent = `${d.total} rows`;
+    $("#tvTable").innerHTML = renderTable(d.columns, d.rows, d.sort, d.dir);
+    const pages = Math.max(1, Math.ceil(d.total / d.size));
+    $("#tvPage").textContent = `page ${d.page} / ${pages}`;
+    $("#tvPrev").disabled = d.page <= 1; $("#tvNext").disabled = d.page >= pages;
+    document.querySelectorAll("#tvTable th").forEach((th) => (th.onclick = () => {
+      const c = th.dataset.c; state.dir = state.sort === c && state.dir === "desc" ? "asc" : "desc"; state.sort = c; state.page = 1; loadRows();
+    }));
+    document.querySelectorAll("#tvTable tbody tr").forEach((tr, i) => (tr.onclick = () => openRow(d, d.rows[i])));
+  } catch (e) { showError(e); }
+}
+function renderTable(cols, rows, sort, dir) {
+  const head = cols.map((c) => `<th data-c="${esc(c)}">${esc(c)}${c === sort ? (dir === "asc" ? " ▲" : " ▼") : ""}</th>`).join("");
+  const body = rows.map((r) => "<tr>" + r.map((v) => v === null ? '<td class="null">NULL</td>' : `<td>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</td>`).join("") + "</tr>").join("");
+  return `<thead><tr>${head}</tr></thead><tbody>${body || `<tr><td colspan="${cols.length}" class="muted">No rows</td></tr>`}</tbody>`;
+}
+async function openRow(d, r) {
+  let full = Object.fromEntries(d.columns.map((c, i) => [c, r[i]]));
+  if (d.pk) { try { full = await api(`/api/tables/${encodeURIComponent(current)}/row?pk=${encodeURIComponent(full[d.pk])}`); } catch (e) { /* keep the short version */ } }
+  sheet(`<div class="row"><b class="grow">${esc(current)} ${d.pk ? "· " + esc(full[d.pk]) : ""}</b><button class="btn ghost" onclick="closeSheet()">Close</button></div>` +
+    Object.entries(full).map(([k, v]) => `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${v === null ? '<span class="muted">NULL</span>' : esc(prettify(v))}</div></div>`).join(""));
+}
+function prettify(v) {
+  if (typeof v === "string" && /^[\[{]/.test(v.trim())) { try { return JSON.stringify(JSON.parse(v), null, 2); } catch (e) { /* not JSON */ } }
+  return v;
+}
+$("#backTables").onclick = loadTables;
+$("#tvPrev").onclick = () => { state.page--; loadRows(); };
+$("#tvNext").onclick = () => { state.page++; loadRows(); };
+let searchT; $("#tvSearch").oninput = (e) => { clearTimeout(searchT); searchT = setTimeout(() => { state.q = e.target.value; state.page = 1; loadRows(); }, 350); };
+$("#tvSchema").onclick = async () => {
+  try {
+    const s = await api(`/api/tables/${encodeURIComponent(current)}/schema`);
+    sheet(`<div class="row"><b class="grow">${esc(current)} schema</b><button class="btn ghost" onclick="closeSheet()">Close</button></div>
+      <div class="scroll" style="margin:10px 0"><table>${renderTable(["Field", "Type", "Null", "Key", "Default"], s.columns.map((c) => [c.Field, c.Type, c.Null, c.Key, c.Default]))}</table></div>
+      <pre>${esc(s.create)}</pre>`);
+  } catch (e) { showError(e); }
+};
+
+// ---------- SQL ----------
+const SNIPPETS = [
+  ["Pending queue", "SELECT a.id, a.state, a.mode, a.approved_at, j.title, j.company\nFROM applications a JOIN jobs j ON j.id = a.job_id\nWHERE a.state IN ('queued','filling','review','submit','submitting')\nORDER BY a.id;"],
+  ["Needs you", "SELECT a.id, j.title, j.company, a.error, a.missing, a.apply_url\nFROM applications a JOIN jobs j ON j.id = a.job_id\nWHERE a.state = 'needs_you' ORDER BY a.id DESC;"],
+  ["Queue summary", "SELECT state, COUNT(*) AS n FROM applications GROUP BY state;"],
+  ["Top matches", "SELECT id, title, company, score, shortlist_chance, status\nFROM jobs WHERE score IS NOT NULL\nORDER BY score DESC LIMIT 25;"],
+  ["Today's activity", "SELECT e.ts, e.event, j.title, j.company, e.detail\nFROM job_events e LEFT JOIN jobs j ON j.id = e.job_id\nWHERE e.ts >= CURDATE() ORDER BY e.id DESC;"],
+  ["Latest logs", "SELECT ts, run_id, level, message FROM logs ORDER BY id DESC LIMIT 50;"],
+  ["Runs", "SELECT id, kind, label, state, started, finished FROM runs ORDER BY id DESC LIMIT 20;"],
+  ["Table sizes", "SELECT table_name, table_rows, ROUND((data_length+index_length)/1024) AS kb\nFROM information_schema.tables WHERE table_schema = DATABASE();"],
+];
+$("#snippets").innerHTML = SNIPPETS.map(([l], i) => `<button class="chip" data-i="${i}">${esc(l)}</button>`).join("");
+document.querySelectorAll("#snippets .chip").forEach((b) => (b.onclick = () => { $("#sql").value = SNIPPETS[b.dataset.i][1]; $("#sql").focus(); }));
+$("#sql").value = localStorage.getItem("dbc_sql") || "";
+$("#sql").oninput = () => localStorage.setItem("dbc_sql", $("#sql").value);
+$("#clearSql").onclick = () => { $("#sql").value = ""; localStorage.removeItem("dbc_sql"); $("#sqlResult").innerHTML = ""; $("#sqlMeta").textContent = ""; };
+$("#runSql").onclick = () => runSql(false);
+
+async function runSql(confirm) {
+  const sql = $("#sql").value.trim(); if (!sql) return;
+  $("#runSql").disabled = true; $("#sqlMeta").textContent = "running…"; showError(null);
+  try {
+    const r = await api("/api/query", { method: "POST", body: JSON.stringify({ sql, confirm }) });
+    $("#sqlMeta").textContent = `${r.ms} ms`;
+    if (r.columns.length) {
+      $("#sqlResult").innerHTML = `<div class="card"><h2>${r.rows.length} row(s)${r.truncated ? " — showing the first " + r.rows.length + ", add a LIMIT" : ""}</h2>
+        <div class="scroll"><table id="qTable">${renderTable(r.columns, r.rows)}</table></div></div>`;
+      document.querySelectorAll("#qTable tbody tr").forEach((tr, i) => (tr.onclick = () => {
+        const full = Object.fromEntries(r.columns.map((c, j) => [c, r.rows[i][j]]));
+        sheet(`<div class="row"><b class="grow">Row ${i + 1}</b><button class="btn ghost" onclick="closeSheet()">Close</button></div>` +
+          Object.entries(full).map(([k, v]) => `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${v === null ? '<span class="muted">NULL</span>' : esc(prettify(v))}</div></div>`).join(""));
+      }));
+    } else {
+      $("#sqlResult").innerHTML = `<div class="card">✅ Done. ${r.affected ?? 0} row(s) affected.</div>`;
+    }
+  } catch (e) {
+    if (e.status === 409 && e.data?.needs_confirm) {
+      $("#sqlMeta").textContent = "";
+      sheet(`<b>This statement can change or delete data.</b>
+        <p class="muted small">It runs on the live JobBot database and cannot be undone.</p>
+        <pre style="background:var(--panel2);padding:10px;border-radius:10px;margin:10px 0">${esc(sql)}</pre>
+        <div class="row"><button class="btn ghost grow" onclick="closeSheet()">Cancel</button><button class="btn danger grow" id="confirmRun">Run it</button></div>`);
+      $("#confirmRun").onclick = () => { closeSheet(); runSql(true); };
+    } else { $("#sqlMeta").textContent = ""; showError(e); }
+  } finally { $("#runSql").disabled = false; }
+}
+
+// ---------- history ----------
+async function loadHistory() {
+  try {
+    const h = await api("/api/history");
+    $("#history").innerHTML = h.map((x, i) => `<div class="item" data-i="${i}" style="cursor:pointer"><pre>${esc(x.sql)}</pre>
+      <div class="m">${badge(x.ok ? (x.kind === "write" ? "write" : "ok") : "error")} ${esc(x.ts)} · ${esc(x.ip)}${x.ok ? ` · ${x.rows ?? 0} row(s) · ${x.ms} ms` : " · " + esc(x.error)}</div></div>`).join("") || '<div class="muted small">No queries yet.</div>';
+    document.querySelectorAll("#history .item").forEach((el) => (el.onclick = () => { $("#sql").value = h[el.dataset.i].sql; localStorage.setItem("dbc_sql", $("#sql").value); go("sql"); }));
+  } catch (e) { showError(e); }
+}
+
+// ---------- sheet ----------
+function sheet(html) { $("#sheet").innerHTML = html; $("#sheet").classList.add("on"); $("#sheetBg").classList.add("on"); $("#sheet").scrollTop = 0; }
+function closeSheet() { $("#sheet").classList.remove("on"); $("#sheetBg").classList.remove("on"); }
+$("#sheetBg").onclick = closeSheet;
+
+// ---------- install as an app ----------
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+let installEvt = null;
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvt = e; $("#install").classList.remove("hidden"); });
+window.addEventListener("appinstalled", () => $("#install").classList.add("hidden"));
+$("#install").onclick = async () => {
+  if (!installEvt) return;
+  installEvt.prompt(); await installEvt.userChoice; installEvt = null; $("#install").classList.add("hidden");
+};
+
+// ---------- start ----------
+async function start() {
+  if (!token) return showLogin();
+  try {
+    const i = await api("/api/info");
+    $("#dbinfo").textContent = `${i.database} · MySQL ${i.mysql} · ${i.server}`;
+    go(view);
+  } catch (e) { if (!$("#login").classList.contains("hidden")) return; showError(e); }
+}
+start();
+</script>
+</body>
+</html>

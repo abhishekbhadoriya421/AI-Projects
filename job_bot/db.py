@@ -1,4 +1,5 @@
-"""MySQL storage: jobs, job history, runs, logs, applications, feedback, lessons,
+"""MySQL storage: jobs, job history, runs, logs, applications (with a step-by-step trace),
+background tasks, every AI call, your permission decisions, emails, feedback, lessons,
 skill reports and training runs.
 
 One-time setup (creates database `jobbot` and a MySQL user `jobbot` that can only use it):
@@ -16,10 +17,12 @@ from pymysql.cursors import DictCursor
 
 ROOT = Path(__file__).parent
 DB_FILE = ROOT / "data" / "db.json"
-JSON_COLS = {"analysis", "stats", "digest", "filled", "missing", "job", "skills", "plan", "metrics"}
+JSON_COLS = {"analysis", "stats", "digest", "filled", "missing", "job", "skills", "plan", "metrics",
+             "payload", "result", "steps", "trace", "info", "attachments"}
 
-JOB_STATUSES = ["scored", "ready", "applied", "interview", "offer", "rejected", "skipped"]
-APP_ACTIVE = ("queued", "filling", "review", "submit", "submitting")
+JOB_STATUSES = ["new", "scored", "ready", "applied", "interview", "offer", "rejected", "skipped"]
+APP_ACTIVE = ("queued", "filling", "review", "submit", "submitting", "drafting", "email_review",
+              "sending")
 
 
 class NotConfigured(Exception):
@@ -80,6 +83,48 @@ SCHEMA = [
         state VARCHAR(20), base VARCHAR(200), model VARCHAR(100), examples INT,
         metrics JSON NULL
     ) CHARACTER SET utf8mb4""",
+    # every unit of background work (search one site, analyse one job, fill one form...)
+    """CREATE TABLE IF NOT EXISTS tasks (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        kind VARCHAR(24) NOT NULL, pool VARCHAR(12) NOT NULL, label VARCHAR(300),
+        ref VARCHAR(64) NULL, run_id INT NULL, parent_id BIGINT NULL,
+        state VARCHAR(20) NOT NULL, payload JSON NULL, result JSON NULL, steps JSON NULL,
+        worker VARCHAR(64) NULL, attempts INT NOT NULL DEFAULT 0, error TEXT NULL,
+        created DATETIME, started DATETIME NULL, finished DATETIME NULL,
+        INDEX (run_id), INDEX (state), INDEX (kind), INDEX (ref), INDEX (created)
+    ) CHARACTER SET utf8mb4""",
+    # every prompt sent to Ollama and its answer, with timings
+    """CREATE TABLE IF NOT EXISTS llm_calls (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY, ts DATETIME, task_id BIGINT NULL, run_id INT NULL,
+        purpose VARCHAR(120), model VARCHAR(80), prompt_tokens INT NULL, output_tokens INT NULL,
+        seconds DOUBLE NULL, tok_s DOUBLE NULL, system_text MEDIUMTEXT, prompt_text MEDIUMTEXT,
+        response_text MEDIUMTEXT, error TEXT NULL, INDEX (task_id), INDEX (ts)
+    ) CHARACTER SET utf8mb4""",
+    # every permission you gave, refused or took back
+    """CREATE TABLE IF NOT EXISTS approvals (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY, ts DATETIME, action VARCHAR(30) NOT NULL,
+        ref VARCHAR(200) NULL, decision VARCHAR(12) NOT NULL, info JSON NULL,
+        content_hash CHAR(64) NULL, via VARCHAR(80) NULL, INDEX (action), INDEX (ts)
+    ) CHARACTER SET utf8mb4""",
+    # application emails: drafted by the AI, sent only after you approve that exact text
+    """CREATE TABLE IF NOT EXISTS emails (
+        id INT AUTO_INCREMENT PRIMARY KEY, job_id CHAR(10) NULL, app_id INT NULL,
+        to_addr VARCHAR(320), subject VARCHAR(400), body MEDIUMTEXT, attachments JSON NULL,
+        state VARCHAR(16) NOT NULL, approval_id BIGINT NULL, approved_hash CHAR(64) NULL,
+        message_id VARCHAR(300) NULL, error TEXT NULL, created DATETIME, updated DATETIME,
+        sent_at DATETIME NULL, INDEX (state), INDEX (job_id)
+    ) CHARACTER SET utf8mb4""",
+]
+
+# columns added after the first version (MySQL has no ADD COLUMN IF NOT EXISTS)
+MIGRATIONS = [
+    ("jobs", "apply_method", "VARCHAR(10) NULL"),
+    ("jobs", "apply_target", "VARCHAR(500) NULL"),
+    ("jobs", "next_action", "VARCHAR(300) NULL"),
+    ("applications", "method", "VARCHAR(10) NOT NULL DEFAULT 'form'"),
+    ("applications", "approval_id", "BIGINT NULL"),
+    ("applications", "email_id", "INT NULL"),
+    ("applications", "trace", "JSON NULL"),
 ]
 
 
@@ -190,6 +235,11 @@ def setup(admin_user, admin_password, host="127.0.0.1", port=3306, database="job
 def init():
     for stmt in SCHEMA:
         x(stmt)
+    have = {(r["t"], r["c"]) for r in q(
+        "SELECT TABLE_NAME t, COLUMN_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()")}
+    for table, col, ddl in MIGRATIONS:
+        if (table, col) not in have:
+            x(f"ALTER TABLE `{table}` ADD COLUMN `{col}` {ddl}")
 
 
 def status():
@@ -208,7 +258,8 @@ def status():
 # ---------------- jobs ----------------
 JOB_FIELDS = ["url", "source", "title", "company", "location", "description", "posted", "status",
               "score", "verdict", "shortlist_chance", "prescreen_score", "years_required",
-              "summary", "analysis", "folder", "note", "run_id"]
+              "summary", "analysis", "folder", "note", "run_id", "apply_method", "apply_target",
+              "next_action"]
 
 
 def save_job(jid, job, **fields):
@@ -252,7 +303,8 @@ def get_job(jid):
 
 
 LIST_COLS = ("id, url, source, title, company, location, status, score, verdict, shortlist_chance, "
-             "summary, note, folder, first_seen, updated_at, years_required")
+             "summary, note, folder, first_seen, updated_at, years_required, apply_method, "
+             "apply_target, next_action, run_id")
 
 
 def list_jobs(status=None, limit=300):
@@ -349,15 +401,22 @@ def logs(run_id=None, limit=500):
 
 
 # ---------------- applications ----------------
-def app_create(jid, mode):
-    return x("INSERT INTO applications (job_id, state, mode, approved_at) VALUES (%s,'queued',%s,%s)",
-             (jid, mode, now()))
+def app_create(jid, mode, method="form", approval_id=None):
+    return x("INSERT INTO applications (job_id, state, mode, approved_at, method, approval_id, trace) "
+             "VALUES (%s,%s,%s,%s,%s,%s,JSON_ARRAY())",
+             (jid, "queued" if method == "form" else "drafting", mode, now(), method, approval_id))
 
 
 def app_update(app_id, **f):
-    f = {k: (_j(v) if k in ("filled", "missing") else v) for k, v in f.items()}
+    f = {k: (_j(v) if k in ("filled", "missing", "trace") else v) for k, v in f.items()}
     sets = ", ".join(f"{k}=%s" for k in f)
     x(f"UPDATE applications SET {sets} WHERE id=%s", (*f.values(), app_id))
+
+
+def app_trace(app_id, step):
+    """Append one step to the application's JSON trace (what JobBot did, when, and why)."""
+    x("UPDATE applications SET trace=JSON_ARRAY_APPEND(COALESCE(trace, JSON_ARRAY()), '$', "
+      "CAST(%s AS JSON)) WHERE id=%s", (_j(step), app_id))
 
 
 def app_get(app_id):
@@ -368,8 +427,14 @@ def app_for_job(jid):
     return q1("SELECT * FROM applications WHERE job_id=%s ORDER BY id DESC LIMIT 1", (jid,))
 
 
+APP_LIST_COLS = ("a.id, a.job_id, a.state, a.mode, a.method, a.approved_at, a.started, a.finished, a.ats, "
+                 "a.apply_url, a.filled, a.missing, a.screenshot, a.error, a.approval_id, a.email_id, "
+                 "JSON_LENGTH(a.trace) AS steps")
+
+
 def apps(states=None, limit=200):
-    sql = ("SELECT a.*, j.title, j.company, j.score, j.shortlist_chance FROM applications a "
+    """Applications without their (long) trace: app_get() has everything."""
+    sql = (f"SELECT {APP_LIST_COLS}, j.title, j.company, j.score, j.shortlist_chance FROM applications a "
            "JOIN jobs j ON j.id=a.job_id")
     if states:
         sql += f" WHERE a.state IN ({', '.join(['%s'] * len(states))})"
@@ -449,15 +514,142 @@ def train_runs(limit=10):
     return q("SELECT * FROM train_runs ORDER BY id DESC LIMIT %s", (limit,))
 
 
+# ---------------- background tasks ----------------
+TASK_OPEN = ("queued", "running")
+
+
+def task_create(kind, pool, label, payload=None, ref=None, run_id=None, parent_id=None):
+    return x("INSERT INTO tasks (kind, pool, label, ref, run_id, parent_id, state, payload, steps, created) "
+             "VALUES (%s,%s,%s,%s,%s,%s,'queued',%s,JSON_ARRAY(),%s)",
+             (kind, pool, (label or "")[:300], ref, run_id, parent_id, _j(payload or {}), now()))
+
+
+def task_get(tid):
+    return q1("SELECT * FROM tasks WHERE id=%s", (tid,))
+
+
+def task_update(tid, **f):
+    f = {k: (_j(v) if k in ("payload", "result") else v) for k, v in f.items()}
+    if f:
+        x(f"UPDATE tasks SET {', '.join(f'{k}=%s' for k in f)} WHERE id=%s", (*f.values(), tid))
+
+
+def task_claim(tid, worker):
+    """queued -> running, atomically (two workers can never run the same task)."""
+    return x("UPDATE tasks SET state='running', worker=%s, started=%s, attempts=attempts+1 "
+             "WHERE id=%s AND state='queued'", (worker, now(), tid)) == 1
+
+
+def task_step(tid, step):
+    x("UPDATE tasks SET steps=JSON_ARRAY_APPEND(COALESCE(steps, JSON_ARRAY()), '$', CAST(%s AS JSON)) "
+      "WHERE id=%s", (_j(step), tid))
+
+
+TASK_LIST_COLS = ("id, kind, pool, label, ref, run_id, parent_id, state, worker, attempts, error, "
+                  "created, started, finished, JSON_LENGTH(steps) AS n_steps")
+
+
+def tasks(run_id=None, states=None, kind=None, ref=None, limit=100):
+    where, args = [], []
+    if run_id:
+        where.append("run_id=%s"); args.append(run_id)
+    if states:
+        where.append(f"state IN ({', '.join(['%s'] * len(states))})"); args += list(states)
+    if kind:
+        where.append("kind=%s"); args.append(kind)
+    if ref:
+        where.append("ref=%s"); args.append(ref)
+    sql = f"SELECT {TASK_LIST_COLS} FROM tasks" + (f" WHERE {' AND '.join(where)}" if where else "")
+    return q(sql + " ORDER BY id DESC LIMIT %s", (*args, limit))
+
+
+def task_counts(run_id=None):
+    sql = "SELECT kind, state, COUNT(*) n FROM tasks" + (" WHERE run_id=%s" if run_id else "") + \
+          " GROUP BY kind, state"
+    return q(sql, (run_id,) if run_id else None)
+
+
+# ---------------- AI calls (everything sent to Ollama, and its answer) ----------------
+def llm_call_add(**f):
+    cols = ["ts", "task_id", "run_id", "purpose", "model", "prompt_tokens", "output_tokens", "seconds",
+            "tok_s", "system_text", "prompt_text", "response_text", "error"]
+    f["ts"] = f.get("ts") or now()
+    return x(f"INSERT INTO llm_calls ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})",
+             tuple(f.get(c) for c in cols))
+
+
+def llm_calls(task_id=None, limit=50):
+    cols = ("id, ts, task_id, run_id, purpose, model, prompt_tokens, output_tokens, seconds, tok_s, "
+            "error, LEFT(response_text, 160) AS preview")
+    if task_id:
+        return q(f"SELECT {cols} FROM llm_calls WHERE task_id=%s ORDER BY id", (task_id,))
+    return q(f"SELECT {cols} FROM llm_calls ORDER BY id DESC LIMIT %s", (limit,))
+
+
+def llm_call_get(cid):
+    return q1("SELECT * FROM llm_calls WHERE id=%s", (cid,))
+
+
+def llm_stats(hours=24):
+    return q1("SELECT COUNT(*) calls, COALESCE(SUM(seconds),0) seconds, COALESCE(AVG(seconds),0) avg_s, "
+              "COALESCE(AVG(tok_s),0) avg_tok_s, SUM(error IS NOT NULL) errors FROM llm_calls "
+              "WHERE ts >= %s", (now() - timedelta(hours=hours),))
+
+
+# ---------------- your permissions (every decision is kept) ----------------
+def approval_add(action, decision, ref=None, info=None, content_hash=None, via=None):
+    return x("INSERT INTO approvals (ts, action, ref, decision, info, content_hash, via) "
+             "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+             (now(), action, (str(ref) if ref is not None else None), decision, _j(info), content_hash,
+              (via or "")[:80]))
+
+
+def approval_get(aid):
+    return q1("SELECT * FROM approvals WHERE id=%s", (aid,))
+
+
+def approvals(limit=100, action=None):
+    if action:
+        return q("SELECT * FROM approvals WHERE action=%s ORDER BY id DESC LIMIT %s", (action, limit))
+    return q("SELECT * FROM approvals ORDER BY id DESC LIMIT %s", (limit,))
+
+
+# ---------------- emails ----------------
+def email_create(job_id, app_id, to_addr, subject, body, attachments):
+    t = now()
+    return x("INSERT INTO emails (job_id, app_id, to_addr, subject, body, attachments, state, created, updated) "
+             "VALUES (%s,%s,%s,%s,%s,%s,'draft',%s,%s)",
+             (job_id, app_id, to_addr, subject, body, _j(attachments or []), t, t))
+
+
+def email_get(eid):
+    return q1("SELECT * FROM emails WHERE id=%s", (eid,))
+
+
+def email_update(eid, **f):
+    f = {k: (_j(v) if k == "attachments" else v) for k, v in f.items()} | {"updated": now()}
+    x(f"UPDATE emails SET {', '.join(f'{k}=%s' for k in f)} WHERE id=%s", (*f.values(), eid))
+
+
+def emails(states=None, limit=100):
+    sql = ("SELECT e.*, j.title, j.company FROM emails e LEFT JOIN jobs j ON j.id=e.job_id")
+    if states:
+        return q(sql + f" WHERE e.state IN ({', '.join(['%s'] * len(states))}) ORDER BY e.id DESC LIMIT %s",
+                 (*states, limit))
+    return q(sql + " ORDER BY e.id DESC LIMIT %s", (limit,))
+
+
 # ---------------- moving everything to another MySQL ----------------
 CARRY_FILE = ROOT / "data" / "carry_over.json"
 CARRY_TABLES = ["jobs", "job_events", "runs", "logs", "applications", "feedback", "lessons",
-                "skill_reports", "train_runs"]
+                "skill_reports", "train_runs", "tasks", "llm_calls", "approvals", "emails"]
 
 
 def export_all(path=CARRY_FILE):
     """Every table as JSON. setup() imports this file into a new, empty database."""
-    data = {t: q(f"SELECT * FROM `{t}`") for t in CARRY_TABLES}
+    present = {r["t"] for r in q("SELECT TABLE_NAME t FROM information_schema.TABLES "
+                                  "WHERE TABLE_SCHEMA=DATABASE()")}
+    data = {t: q(f"SELECT * FROM `{t}`") for t in CARRY_TABLES if t in present}
     Path(path).write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
     return {t: len(v) for t, v in data.items()}
 

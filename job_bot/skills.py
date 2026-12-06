@@ -97,7 +97,7 @@ def make_report(cfg, llm, days=7, log=print):
     user = ("SKILLS ASKED FOR (skill: jobs asking):\n" +
             "\n".join(f"- {s['skill']}: {s['jobs']}" for s in top) +
             f"\n\nRESUME:\n{resume[:3500]}")
-    plan = llm.ask_json(system, user, schema=PLAN_SCHEMA)
+    plan = llm.ask_json(system, user, schema=PLAN_SCHEMA, purpose="skills study plan")
     rid = db.skill_report_save(days, n, top, plan)
     log("Skills report saved: see the Skills tab.")
     return {"id": rid, "jobs": n, "skills": top, "plan": plan}

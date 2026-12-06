@@ -127,7 +127,7 @@ def propose_lessons(llm, log=print):
         "Do not repeat existing lessons. Reply in JSON.")
     user = ("EXISTING LESSONS:\n" + ("\n".join(f"- {t}" for t in existing) or "(none)") +
             "\n\nFEEDBACK:\n" + "\n\n".join(_describe(f) for f in new_fb[-25:]))
-    out = llm.ask_json(system, user, schema=LESSON_SCHEMA)
+    out = llm.ask_json(system, user, schema=LESSON_SCHEMA, purpose="learn lessons from feedback")
     have = {t.lower() for t in existing}
     added = []
     for l in out.get("lessons", [])[:5]:

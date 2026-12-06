@@ -20,10 +20,12 @@ SCORE_SCHEMA = {
         "resume_changes": {"type": "array", "items": {"type": "string"}},
         "skills_to_learn": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
+        "how_to_apply": {"type": "string"},
+        "apply_email": {"type": "string"},
     },
     "required": ["summary", "score", "verdict", "shortlist_chance", "chance_reason",
                  "matching_skills", "missing_skills", "keywords_to_use", "resume_changes",
-                 "skills_to_learn", "reason"],
+                 "skills_to_learn", "reason", "how_to_apply", "apply_email"],
 }
 
 VERIFY_SCHEMA = {
@@ -71,11 +73,15 @@ def score_job(llm, resume, job, years_exp=None):
         "matching project first). Never suggest adding skills or experience the candidate lacks.\n"
         "skills_to_learn: up to 5 short skill names the job wants that the candidate lacks "
         "(e.g. 'Docker', 'AWS Lambda').\n"
+        "how_to_apply: one short sentence on how the posting says to apply (e.g. 'Apply through "
+        "the job link', 'Email your CV to jobs@acme.com with the subject Backend Developer').\n"
+        "apply_email: the email address the posting asks applications to be sent to, copied "
+        "exactly; empty string if it does not ask for applications by email.\n"
         "Reply in JSON.")
     if years_exp:
         system += f"\nThe candidate has about {years_exp} years of professional experience."
     user = f"RESUME:\n{resume}\n\n---\nJOB:\n{_job_text(job)}"
-    a = llm.ask_json(system + learning.addendum("score"), user, schema=SCORE_SCHEMA)
+    a = llm.ask_json(system + learning.addendum("score"), user, schema=SCORE_SCHEMA, purpose="analyse job")
     return clean_analysis(adjust(a, years_required(job.get("description", "")), years_exp), resume)
 
 
@@ -154,12 +160,34 @@ def answer_question(llm, resume, job, question):
               "No placeholders. Reply in JSON.")
     user = (f"RESUME:\n{resume}\n\n---\nJOB:\n{_job_text(job)[:2500]}\n\n---\n"
             f"QUESTION: {question}")
-    return llm.ask_json(system, user, schema=ANSWER_SCHEMA).get("answer", "").strip()
+    return llm.ask_json(system, user, schema=ANSWER_SCHEMA, purpose="answer a form question").get("answer", "").strip()
 
 
 # ---------- code-level guards (small models don't always obey prompt rules) ----------
 def _has(term, text):
     return re.search(r"(?<![\w.])" + re.escape(term) + r"(?![\w])", text, re.I) is not None
+
+
+def resume_skills(resume):
+    """Skills listed in the resume's skills section ('- **Backend:** Node.js, Express, ...')."""
+    out, inside = [], False
+    for line in resume.splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            inside = "skill" in s.lower()
+            continue
+        if inside and s:
+            s = re.sub(r"^[-*•]\s*(\*\*[^*]+\*\*:?|[^:]{1,40}:)?", "", s)
+            for part in re.split(r"[,;|]|\s/\s", s):
+                part = re.sub(r"\([^)]*\)", "", part).strip(" .*")
+                if 1 < len(part) <= 40:
+                    out.append(part)
+    return list(dict.fromkeys(out))
+
+
+def skill_overlap(skills, text):
+    """Which of your skills a job posting mentions (no AI: plain text matching)."""
+    return [s for s in skills if _in_resume(s, text)]
 
 
 def forbidden_terms(resume, analysis):
@@ -238,7 +266,7 @@ def tailor_resume(llm, resume, job, analysis, forbidden=()):
             f"{', '.join(analysis.get('keywords_to_use', []))}")
     if forbidden:
         user += f"\n\nThe candidate does NOT have these. Do not mention them: {', '.join(forbidden)}"
-    return llm.ask(system + learning.addendum("resume"), user)
+    return llm.ask(system + learning.addendum("resume"), user, purpose="tailor resume")
 
 
 def cover_letter(llm, resume, job, forbidden=()):
@@ -251,7 +279,7 @@ def cover_letter(llm, resume, job, forbidden=()):
     user = f"RESUME:\n{resume}\n\n---\nJOB:\n{_job_text(job)}"
     if forbidden:
         user += f"\n\nThe candidate does NOT have these. Do not mention them: {', '.join(forbidden)}"
-    letter = llm.ask(system + learning.addendum("cover"), user, temperature=0.5)
+    letter = llm.ask(system + learning.addendum("cover"), user, temperature=0.5, purpose="cover letter")
     # drop leftover placeholder lines such as "[Recipient's Name]"
     lines = [l for l in letter.splitlines() if not re.fullmatch(r"\s*\[[^\]]+\]\s*,?\s*", l)]
     return "\n".join(lines).strip()
@@ -262,4 +290,4 @@ def verify(llm, original, tailored):
               "date, degree, certification, skill, tool, metric) that is NOT supported by the "
               "ORIGINAL resume. Rephrasing is fine; new facts are not. ok=true if none. JSON only.")
     user = f"ORIGINAL:\n{original}\n\n---\nTAILORED:\n{tailored}"
-    return llm.ask_json(system, user, schema=VERIFY_SCHEMA)
+    return llm.ask_json(system, user, schema=VERIFY_SCHEMA, purpose="fact-check resume")

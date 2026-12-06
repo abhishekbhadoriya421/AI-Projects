@@ -2,6 +2,12 @@
 
 Start:  python server.py         (or double-click start_server.bat)
 Then open the URL it prints on your phone (scan the QR code) and "Install app".
+
+At startup it also starts Redis (the work queue) and the background workers (their own console
+window: you see every step). Searches, AI analyses, tailoring, form filling and emails all run
+as tasks on those workers, several at once. The Live screen in the app shows all of it.
+Nothing that acts for you outside this laptop (submitting a form, sending an email) happens
+without your explicit permission, and every permission decision is stored in MySQL.
 """
 import json
 import re
@@ -21,7 +27,7 @@ from typing import Optional
 import pymysql
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -29,8 +35,12 @@ import agent
 import apply_bot
 import db
 import ide
+import jobqueue as jq
 import learning
+import mailer
 import main as bot
+import pipeline
+import services
 import trainer
 import utils
 from job_sources import SOURCES
@@ -82,8 +92,20 @@ def auth(request: Request):
         raise HTTPException(401, "Missing or wrong access token")
 
 
-# ---------------- background task runner (one long job at a time) ----------------
+def via(request: Request):
+    """Where a decision came from, stored with every permission (device + address)."""
+    ua = request.headers.get("user-agent", "")
+    dev = next((n for k, n in (("Android", "Android phone"), ("iPhone", "iPhone"), ("iPad", "iPad"),
+                               ("Windows", "Windows PC"), ("Macintosh", "Mac"), ("Linux", "Linux"))
+                if k in ua), "app")
+    return f"{dev} {request.client.host if request.client else ''}".strip()[:80]
+
+
+# ---------------- exclusive server jobs (training, building a model, learning) ----------------
 class Runner:
+    """The few heavy jobs that must run alone (they use the whole GPU). Everything else is a task
+    on the workers."""
+
     def __init__(self):
         self.lock = threading.Lock()
         self.task = None
@@ -114,6 +136,7 @@ class Runner:
                 print(line)
                 if run_id:
                     db.log(run_id, str(msg))
+                jq.emit("server", str(msg), run=run_id)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -125,10 +148,7 @@ class Runner:
                 stats = t["result"] if isinstance(t["result"], dict) else {"result": t["result"]}
                 t["state"] = "done"
                 log("✔ Finished")
-            except bot.Stopped:
-                t["state"] = "stopped"
-                log("■ Stopped by you")
-            except InterruptedError:
+            except (bot.Stopped, InterruptedError):
                 t["state"] = "stopped"
                 log("■ Stopped by you")
             except Exception as e:  # noqa: BLE001 - show any failure in the app
@@ -155,6 +175,13 @@ class Runner:
 
 
 runner = Runner()
+BOOT = {"state": "starting", "log": []}
+
+
+def boot_log(msg):
+    BOOT["log"].append(f"{time.strftime('%H:%M:%S')} {msg}")
+    del BOOT["log"][:-60]
+    print(msg)
 
 
 # ---------------- helpers ----------------
@@ -163,9 +190,10 @@ def cfg():
 
 
 def client(c=None):
-    o = (c or cfg())["ollama"]
+    c = c or cfg()
+    o = c["ollama"]
     return OllamaClient(o["host"], o["model"], o.get("num_ctx", 6144), o.get("temperature", 0.3),
-                        o.get("timeout", 900), o.get("think"))
+                        o.get("timeout", 900), o.get("think"), options=bot.llm_options(c))
 
 
 def find_row(jid):
@@ -197,16 +225,23 @@ def resume_path():
     return p if p.is_absolute() else ROOT / p
 
 
-def kick_apply_queue():
-    """Start working on approved applications if the laptop is idle."""
+def enqueue(*a, **k):
+    """jq.enqueue, with a clear message for the app when Redis is down."""
     try:
-        if runner.busy() or not db.apps_todo():
-            return False
-        runner.start("apply", "Apply to approved jobs",
-                     lambda log, stop, rid: apply_bot.process_queue(cfg(), log, stop))
-        return True
-    except HTTPException:
-        return False
+        return jq.enqueue(*a, **k)
+    except jq.RedisDown as e:
+        raise HTTPException(503, str(e))
+
+
+def where(row):
+    return f"{(row.get('title') or '')[:60]} @ {(row.get('company') or '')[:30]}"
+
+
+def write_settings(section, values):
+    current = json.loads(bot.SETTINGS.read_text(encoding="utf-8")) if bot.SETTINGS.exists() else {}
+    current.setdefault(section, {}).update(values)
+    bot.SETTINGS.parent.mkdir(exist_ok=True)
+    bot.SETTINGS.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 # ---------------- API ----------------
@@ -223,6 +258,11 @@ def _no_db(_req, e):
 def _db_down(_req, e):
     return JSONResponse({"detail": f"MySQL is not reachable (is the MySQL94 service running?): {e}",
                          "code": "db_down"}, status_code=503)
+
+
+@app.exception_handler(jq.RedisDown)
+def _redis_down(_req, e):
+    return JSONResponse({"detail": str(e), "code": "redis_down"}, status_code=503)
 
 
 class TextIn(BaseModel):
@@ -295,6 +335,48 @@ class UseIn(BaseModel):
     on: bool
 
 
+class AnswersIn(BaseModel):
+    answers: dict
+    save: bool = True
+
+
+class EmailIn(BaseModel):
+    to: Optional[str] = None
+    subject: Optional[str] = None
+    body: Optional[str] = None
+
+
+class KeywordsIn(BaseModel):
+    task_id: int
+    keywords: list[str] = []
+
+
+class PauseIn(BaseModel):
+    on: bool
+    pool: Optional[str] = None
+
+
+class WorkersIn(BaseModel):
+    threads: Optional[dict] = None
+    console: Optional[bool] = None
+
+
+# ---------------- status + live view ----------------
+def live_summary():
+    out = {"redis": jq.ok(), "boot": BOOT["state"]}
+    if not out["redis"]:
+        return out
+    ws = jq.workers()
+    q = jq.queue_lengths()
+    out |= {"workers": len(ws), "busy": sum(w.get("state") == "busy" for w in ws),
+            "queued": sum(q.values()), "paused": jq.paused()}
+    return out
+
+
+def active_run_row():
+    return db.q1("SELECT id, label, started FROM runs WHERE kind='run' AND state='running' ORDER BY id DESC LIMIT 1")
+
+
 @api.get("/status")
 def status():
     c = cfg()
@@ -305,21 +387,26 @@ def status():
     out = {"ollama_ok": ok, "model": c["ollama"]["model"], "models": models,
            "model_installed": c["ollama"]["model"] in models, "task": runner.public(),
            "auto_run_every_hours": c.get("schedule", {}).get("auto_run_every_hours", 0),
+           "auto_search": pipeline.perm(c, "auto_search"),
            "last_auto_run": load_state().get("last_auto_run"), "server_time": now(),
-           "db": {"configured": db.configured()}, "ide": bool(c.get("ide", {}).get("enabled"))}
+           "db": {"configured": db.configured()}, "ide": bool(c.get("ide", {}).get("enabled")),
+           "live": live_summary()}
     if not db.configured():
         return out
     try:
         lsum = learning.summary()
         last = db.last_search_run()
         rep = db.skill_report_latest()
+        run = active_run_row()
         out |= {"counts": db.counts(),
                 "learning": {"pending": lsum["pending"], "feedback_new": lsum["feedback_new"]},
-                "needs_you": len(db.apps(("review", "needs_you"))),
+                "needs_you": len(db.apps(("review", "needs_you", "email_review", "failed"))),
+                "inbox": len(inbox_items()),
                 "applying": len(db.apps(db.APP_ACTIVE)),
                 "applied_today": db.submitted_today(),
                 "last_run": {"id": last["id"], "digest": last["digest"], "finished": last["finished"]}
                 if last else None,
+                "active_run": run,
                 "unseen_runs": db.unseen_runs(),
                 "skills_headline": ((rep or {}).get("plan") or {}).get("headline"),
                 "db": {"configured": True, "ok": True}}
@@ -328,6 +415,137 @@ def status():
     return out
 
 
+@api.get("/live")
+def live(after: int = 0):
+    """Everything happening right now: workers, queues, running tasks, the live feed, AI speed."""
+    out = jq.snapshot(after) | {"pools": jq.POOLS, "process": services.worker_process(),
+                                "boot": BOOT, "server_task": {k: v for k, v in runner.public().items()
+                                                              if k != "lines"}}
+    c = cfg()
+    out["threads"] = jq.DEFAULT_THREADS | ((c.get("workers") or {}).get("threads") or {})
+    out["console"] = bool((c.get("workers") or {}).get("console", True))
+    if db.configured():
+        out["running"] = db.tasks(states=("running",), limit=40)
+        out["waiting"] = db.tasks(states=("queued",), limit=40)
+        out["recent"] = db.q(f"SELECT {db.TASK_LIST_COLS} FROM tasks WHERE state NOT IN ('queued','running') "
+                             "ORDER BY COALESCE(finished, created) DESC LIMIT 25")
+        run = active_run_row()
+        if run and out.get("redis"):
+            run["counters"] = jq.run_get(run["id"])
+            run["tasks"] = db.task_counts(run["id"])
+        out["run"] = run
+        out["ai"] = db.llm_stats(1)
+        out["inbox"] = len(inbox_items())
+    return out
+
+
+@api.get("/tasks")
+def tasks_list(run_id: Optional[int] = None, state: str = "", kind: str = "", ref: str = "", limit: int = 100):
+    return db.tasks(run_id=run_id, states=tuple(state.split(",")) if state else None, kind=kind or None,
+                    ref=ref or None, limit=min(limit, 500))
+
+
+@api.get("/tasks/{tid}")
+def task_detail(tid: int):
+    t = db.task_get(tid)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    t["ai_calls"] = db.llm_calls(task_id=tid)
+    t["children"] = db.q("SELECT state, COUNT(*) n FROM tasks WHERE parent_id=%s GROUP BY state", (tid,))
+    t["kind_info"] = jq.KINDS.get(t["kind"], ("", "", True))[1]
+    t["retry_safe"] = jq.KINDS.get(t["kind"], ("", "", False))[2]
+    if t["kind"] in ("apply", "draft_email") and t.get("ref"):
+        t["app_id"] = int(t["ref"])
+    if t["kind"] in ("analyze", "tailor") and t.get("ref"):
+        t["job_id"] = t["ref"]
+    return t
+
+
+@api.post("/tasks/{tid}/cancel")
+def task_cancel(tid: int, request: Request):
+    t = db.task_get(tid)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    if not jq.cancel_task(tid, f"Cancelled by you ({via(request)})"):
+        raise HTTPException(400, f"This task is '{t['state']}'")
+    return {"ok": True, "message": "Cancelled" if t["state"] == "queued" else
+            "Stopping at its next safe point (an AI call can take a minute)"}
+
+
+@api.post("/tasks/{tid}/retry")
+def task_retry(tid: int):
+    t = db.task_get(tid)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    if t["state"] in db.TASK_OPEN:
+        raise HTTPException(400, "It is still queued or running")
+    if t["kind"] in ("apply", "draft_email", "send_email"):
+        raise HTTPException(400, "Retry it from the application (it may need your permission again)")
+    p = t.get("payload") or {}
+    if t["kind"] == "analyze":
+        p = p | {"again": True}
+    nid = enqueue(t["kind"], f"Retry: {t['label']}"[:300], p, ref=t.get("ref"), parent_id=tid, urgent=True)
+    return {"task_id": nid}
+
+
+@api.get("/llm")
+def llm_list(limit: int = 50):
+    return {"calls": db.llm_calls(limit=min(limit, 300)), "stats_1h": db.llm_stats(1), "stats_24h": db.llm_stats(24)}
+
+
+@api.get("/llm/{cid}")
+def llm_detail(cid: int):
+    c = db.llm_call_get(cid)
+    if not c:
+        raise HTTPException(404, "Not found")
+    return c
+
+
+@api.post("/pause")
+def pause(body: PauseIn, request: Request):
+    if body.pool and body.pool not in jq.POOLS:
+        raise HTTPException(400, "Unknown pool")
+    jq.set_paused(body.on, body.pool)
+    db.approval_add("pause" if body.on else "resume", "granted", ref=body.pool or "all", via=via(request))
+    return {"ok": True}
+
+
+@api.get("/workers")
+def workers_get():
+    c = cfg()
+    w = c.get("workers") or {}
+    return {"threads": jq.DEFAULT_THREADS | (w.get("threads") or {}), "console": bool(w.get("console", True)),
+            "pools": jq.POOLS, "process": services.worker_process(), "workers": jq.workers()}
+
+
+LIMITS = {"net": (1, 8), "ai": (1, 2), "browser": (0, 3), "mail": (0, 2)}
+
+
+@api.put("/workers")
+def workers_put(body: WorkersIn):
+    vals = {}
+    if body.threads is not None:
+        th = {}
+        for k, v in body.threads.items():
+            if k in LIMITS:
+                lo, hi = LIMITS[k]
+                th[k] = max(lo, min(hi, int(v)))
+        vals["threads"] = th
+    if body.console is not None:
+        vals["console"] = bool(body.console)
+    if vals:
+        write_settings("workers", vals)
+    threading.Thread(target=services.restart_workers, args=(cfg(), boot_log), daemon=True).start()
+    return workers_get() | {"message": "Saved. The workers restart (current steps finish first)."}
+
+
+@api.post("/workers/restart")
+def workers_restart():
+    threading.Thread(target=services.restart_workers, args=(cfg(), boot_log), daemon=True).start()
+    return {"ok": True, "message": "Restarting the workers: their current steps finish first."}
+
+
+# ---------------- searching ----------------
 @api.post("/runs/seen")
 def runs_seen():
     db.mark_runs_seen()
@@ -342,28 +560,37 @@ def task(since: int = 0):
 @api.post("/run")
 def run():
     db.conn()
-    return runner.start("run", "Find & analyse jobs",
-                        lambda log, stop, rid: bot.cmd_run(cfg(), log, stop, rid))
+    try:
+        rid = pipeline.start_run(cfg(), "you")
+    except pipeline.Busy as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True, "run_id": rid, "message": f"Search #{rid} started: watch it on Live"}
 
 
 @api.post("/tailor")
 def tailor(body: TailorIn):
     if len(body.description.strip()) < 50:
         raise HTTPException(400, "Paste the full job description (at least a few lines).")
-    return runner.start("tailor", f"Tailor: {body.title} @ {body.company}",
-                        lambda log, stop, rid: bot.tailor_text(cfg(), body.description, body.url,
-                                                               body.title, body.company, log))
+    tid = enqueue("tailor_text", f"Analyse + tailor: {body.title[:60]} @ {body.company[:30]}",
+                  body.model_dump(), urgent=True)
+    return {"ok": True, "task_id": tid}
 
 
 @api.post("/stop")
 def stop():
-    if not runner.busy():
-        return {"ok": True, "message": "Nothing is running"}
-    runner.stop.set()
-    return {"ok": True, "message": "Stopping after the current step (an AI call can take a minute)"}
+    msgs = []
+    r = active_run_row()
+    if r:
+        n = pipeline.stop_run(r["id"])
+        msgs.append(f"Search #{r['id']} stopped ({n} task(s) cancelled)")
+    if runner.busy():
+        runner.stop.set()
+        msgs.append(f"Stopping '{runner.task['label']}' after its current step")
+    return {"ok": True, "message": "; ".join(msgs) or "Nothing is running"}
 
 
-APPLYING = ("queued", "filling", "review", "submit", "submitting", "needs_you", "failed")
+APPLYING = ("queued", "filling", "review", "submit", "submitting", "needs_you", "failed", "drafting",
+            "email_review", "sending")
 
 
 @api.get("/jobs")
@@ -378,9 +605,10 @@ def jobs(status: str = "scored"):
         rows = db.list_jobs(status)
     return [{k: r.get(k) for k in ("id", "status", "score", "shortlist_chance", "title", "company",
                                    "location", "source", "url", "note", "summary", "first_seen",
-                                   "years_required")}
+                                   "years_required", "apply_method", "apply_target", "next_action")}
             | {"has_files": bool(r.get("folder")),
-               "app": {"id": latest[r["id"]]["id"], "state": latest[r["id"]]["state"]}
+               "app": {"id": latest[r["id"]]["id"], "state": latest[r["id"]]["state"],
+                       "method": latest[r["id"]].get("method")}
                if r["id"] in latest else None} for r in rows]
 
 
@@ -400,37 +628,48 @@ def job_detail(jid: str):
         out |= {"resume": read(f / "resume.md"), "cover": read(f / "cover_letter.txt"),
                 "fact_check": json.loads(read(f / "fact_check.json") or "{}")}
     out["events"] = db.events(jid)
+    out["how"] = apply_bot.detect_method(bot.job_from_row(row), row.get("analysis"))
     a = db.app_for_job(jid)
-    out["app"] = ({k: a[k] for k in ("id", "state", "mode", "ats", "apply_url", "filled", "missing",
-                                     "error", "approved_at", "finished")}
-                  | {"has_shot": bool(a.get("screenshot"))}) if a else None
+    if a:
+        e = db.q1("SELECT id, state, to_addr, subject FROM emails WHERE app_id=%s ORDER BY id DESC LIMIT 1",
+                  (a["id"],))
+        out["app"] = ({k: a.get(k) for k in ("id", "state", "mode", "method", "ats", "apply_url", "filled",
+                                            "missing", "error", "approved_at", "finished", "approval_id")}
+                      | {"has_shot": bool(a.get("screenshot")), "steps": len(a.get("trace") or []),
+                         "email": e})
+    else:
+        out["app"] = None
+    out["tasks"] = db.tasks(ref=jid, limit=20)
     return out
 
 
 @api.post("/jobs/{jid}/tailor")
 def job_tailor(jid: str):
     row = find_row(jid)
-    return runner.start("tailor", f"Tailor: {row['title']} @ {row['company']}",
-                        lambda log, stop, rid: str(bot.tailor_job(cfg(), jid, log)))
+    return {"ok": True, "task_id": enqueue("tailor", f"Tailor: {where(row)}", {"job_id": jid}, ref=jid,
+                                           urgent=True)}
+
+
+@api.post("/jobs/{jid}/analyze")
+def job_analyze(jid: str):
+    row = find_row(jid)
+    return {"ok": True, "task_id": enqueue("analyze", f"Analyse: {where(row)}", {"job_id": jid, "again": True},
+                                           ref=jid, urgent=True)}
 
 
 @api.post("/jobs/bulk")
 def jobs_bulk(body: BulkIn):
-    rows = [find_row(j) for j in body.ids]
+    rows = [find_row(j) for j in dict.fromkeys(body.ids)]
     if body.action == "skip":
         for r in rows:
             db.update_job(r["id"], status="skipped", note="Skipped by you")
         return {"ok": True, "count": len(rows)}
-    if body.action == "tailor":
-        def fn(log, stop, rid):
-            for r in rows:
-                if stop.is_set():
-                    raise bot.Stopped()
-                log(f"Tailoring: {r['title']} @ {r['company']}")
-                bot.tailor_job(cfg(), r["id"], log)
-            return len(rows)
-        return runner.start("tailor", f"Tailor {len(rows)} job(s)", fn)
-    raise HTTPException(400, "action must be skip or tailor")
+    if body.action in ("tailor", "analyze"):
+        ids = [enqueue(body.action, f"{'Tailor' if body.action == 'tailor' else 'Analyse'}: {where(r)}",
+                       {"job_id": r["id"], "again": True}, ref=r["id"]) for r in rows]
+        return {"ok": True, "count": len(ids), "task_ids": ids,
+                "message": f"{len(ids)} task(s) queued: the AI worker does them one by one (see Live)"}
+    raise HTTPException(400, "action must be skip, tailor or analyze")
 
 
 @api.put("/jobs/{jid}/status")
@@ -505,24 +744,59 @@ def job_cover_file(jid: str):
 
 # ---------------- applying (only with your explicit permission) ----------------
 @api.post("/apply")
-def apply(body: ApplyIn):
+def apply(body: ApplyIn, request: Request):
+    """Bulk apply. Your permission is stored for each job; forms go to the browser workers, email
+    applications to the AI (draft only: you approve each email before it is sent)."""
     if not body.consent:
         raise HTTPException(400, "Tick the permission box to let JobBot apply for you.")
     if body.mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
-    created, skipped = [], []
+    if not jq.ok():
+        raise HTTPException(503, "Redis is not running, so applications can't start. See Live.")
+    src = via(request)
+    created, skipped, manual = [], [], []
     for jid in dict.fromkeys(body.ids):
         row = find_row(jid)
         a = db.app_for_job(jid)
-        if row["status"] in ("applied", "interview", "offer") or (a and a["state"] in db.APP_ACTIVE):
-            skipped.append(row["title"])
+        if row["status"] in ("applied", "interview", "offer") or (
+                a and a["state"] in db.APP_ACTIVE + ("needs_you",)):
+            skipped.append({"id": jid, "title": where(row), "why": "already applied, or an application is open"})
             continue
-        created.append(db.app_create(jid, body.mode))
-        db.add_event(jid, "apply:approved", f"You approved applying ({body.mode})")
-    started = kick_apply_queue()
-    return {"created": len(created), "skipped": skipped, "started": started,
-            "message": f"{len(created)} application(s) queued" +
-                       ("" if started else ". They start when the current task finishes.")}
+        how = apply_bot.detect_method(bot.job_from_row(row), row.get("analysis"))
+        db.update_job(jid, apply_method=how["method"], apply_target=how["target"][:500],
+                      next_action=how["action"][:300])
+        if how["method"] == "manual":
+            manual.append({"id": jid, "title": where(row), "why": how["action"], "url": row["url"]})
+            continue
+        app_id = db.app_create(jid, body.mode, how["method"])
+        pid = db.approval_add("apply", "granted", ref=jid, via=src,
+                              info={"app_id": app_id, "title": row["title"], "company": row["company"],
+                                    "method": how["method"], "target": how["target"], "mode": body.mode})
+        db.app_update(app_id, approval_id=pid)
+        mode_txt = "check the form before it is submitted" if body.mode == "review" else "submit directly"
+        apply_bot.Trace(app_id)(
+            "approved", f"You gave permission to apply ({mode_txt if how['method'] == 'form' else 'by email: you approve the email before it is sent'}) "
+                        f"from {src}. Permission #{pid}.", method=how["method"], target=how["target"],
+            mode=body.mode, how_the_posting_says=how.get("how") or None)
+        if how["method"] == "form":
+            tid = enqueue("apply", f"Apply: {where(row)}", {"app_id": app_id}, ref=str(app_id))
+        else:
+            tid = enqueue("draft_email", f"Email draft: {where(row)}", {"app_id": app_id, "to": how["target"]},
+                          ref=str(app_id))
+        db.add_event(jid, "apply:approved", f"You approved applying ({how['method']}, {body.mode})")
+        created.append({"app_id": app_id, "task_id": tid, "job_id": jid, "title": where(row),
+                        "method": how["method"], "target": how["target"]})
+    forms = sum(c["method"] == "form" for c in created)
+    mails = len(created) - forms
+    parts = []
+    if forms:
+        parts.append(f"{forms} form(s) queued for the browser workers")
+    if mails:
+        parts.append(f"{mails} email application(s): the AI drafts them, you approve each one")
+    if manual:
+        parts.append(f"{len(manual)} need you to apply yourself")
+    return {"created": len(created), "items": created, "skipped": skipped, "manual": manual,
+            "message": "; ".join(parts) or "Nothing new to apply to"}
 
 
 @api.get("/apps")
@@ -538,31 +812,38 @@ def _app(aid):
 
 
 @api.post("/apps/{aid}/submit")
-def app_submit(aid: int):
+def app_submit(aid: int, request: Request):
+    """Your second permission (check-first mode): submit this filled form."""
     a = _app(aid)
+    if a.get("method") == "email":
+        raise HTTPException(400, "This application is by email: approve the email instead.")
     if a["state"] not in ("review", "needs_you", "failed"):
         raise HTTPException(400, f"Can't submit an application that is '{a['state']}'")
-    db.app_update(aid, state="submit")
+    row = db.get_job(a["job_id"]) or {}
+    pid = db.approval_add("submit", "granted", ref=aid, via=via(request),
+                          info={"job": a["job_id"], "title": row.get("title"), "company": row.get("company"),
+                                "fields": len(a.get("filled") or [])})
+    db.app_update(aid, state="submit", error=None)
+    apply_bot.Trace(aid)("approved", f"You approved submitting the filled form ({via(request)}). Permission #{pid}.")
     db.add_event(a["job_id"], "apply:submit-approved", "You approved submitting")
-    started = kick_apply_queue()
-    return {"ok": True, "started": started}
-
-
-class AnswersIn(BaseModel):
-    answers: dict
-    save: bool = True
+    tid = enqueue("apply", f"Submit: {where(row)}", {"app_id": aid}, ref=str(aid), urgent=True)
+    return {"ok": True, "task_id": tid}
 
 
 @api.post("/apps/{aid}/answers")
-def app_answers(aid: int, body: AnswersIn):
+def app_answers(aid: int, body: AnswersIn, request: Request):
     """Your answers to the questions the bot couldn't answer; then it fills the form again."""
     a = _app(aid)
     given = {str(k): str(v).strip() for k, v in body.answers.items() if str(v).strip()}
     if not given:
         raise HTTPException(400, "Type at least one answer")
-    filled = {k: v for k, v in (a.get("filled") or [])} | given
-    db.app_update(aid, filled=[[k, v] for k, v in filled.items()], state="queued", error=None,
+    filled = {f[0]: (f[1], f[2] if len(f) > 2 else "earlier fill") for f in (a.get("filled") or []) if f}
+    filled |= {k: (v, "you (answered in the app)") for k, v in given.items()}
+    db.app_update(aid, filled=[[k, v, s] for k, (v, s) in filled.items()], state="queued", error=None,
                   missing=[m for m in (a.get("missing") or []) if m not in given])
+    db.approval_add("answers", "granted", ref=aid, via=via(request), info={"questions": list(given)})
+    apply_bot.Trace(aid)("answers", f"You answered {len(given)} question(s); filling the form again",
+                         answers=given)
     if body.save:  # remember them for future applications (Settings -> Apply profile)
         c = cfg()
         lines = list((c.get("applicant") or {}).get("answers") or [])
@@ -573,22 +854,46 @@ def app_answers(aid: int, body: AnswersIn):
                 lines.append(f"{key} = {v}")
         put_settings({"applicant": {"answers": lines}})
     db.add_event(a["job_id"], "apply:answered", f"You answered {len(given)} question(s)")
-    return {"ok": True, "started": kick_apply_queue()}
+    row = db.get_job(a["job_id"]) or {}
+    return {"ok": True, "task_id": enqueue("apply", f"Apply (with your answers): {where(row)}", {"app_id": aid},
+                                           ref=str(aid), urgent=True)}
 
 
 @api.post("/apps/{aid}/retry")
-def app_retry(aid: int):
+def app_retry(aid: int, request: Request):
     a = _app(aid)
-    db.app_update(aid, state="queued", error=None)
-    return {"ok": True, "started": kick_apply_queue()} | {"job": a["job_id"]}
+    if a["state"] in db.APP_ACTIVE and a["state"] not in ("review", "email_review"):
+        raise HTTPException(400, f"It is still in progress ('{a['state']}')")
+    if a["state"] == "submitted":
+        raise HTTPException(400, "Already submitted")
+    row = db.get_job(a["job_id"]) or {}
+    db.approval_add("retry", "granted", ref=aid, via=via(request), info={"from_state": a["state"]})
+    if a.get("method") == "email":
+        db.app_update(aid, state="drafting", error=None)
+        apply_bot.Trace(aid)("retry", "You asked for a new email draft")
+        tid = enqueue("draft_email", f"Email draft (again): {where(row)}", {"app_id": aid}, ref=str(aid), urgent=True)
+    else:
+        db.app_update(aid, state="queued", error=None)
+        apply_bot.Trace(aid)("retry", "You asked JobBot to try the form again")
+        tid = enqueue("apply", f"Apply (retry): {where(row)}", {"app_id": aid}, ref=str(aid), urgent=True)
+    return {"ok": True, "task_id": tid, "job": a["job_id"]}
 
 
 @api.post("/apps/{aid}/cancel")
-def app_cancel(aid: int):
+def app_cancel(aid: int, request: Request):
     a = _app(aid)
-    if a["state"] in ("submitted",):
+    if a["state"] == "submitted":
         raise HTTPException(400, "Already submitted")
+    for t in db.tasks(ref=str(aid), states=db.TASK_OPEN):
+        if t["kind"] in ("apply", "draft_email"):
+            jq.cancel_task(t["id"], "You cancelled the application")
+    for e in db.q("SELECT id FROM emails WHERE app_id=%s AND state IN ('draft','failed','approved')", (aid,)):
+        db.email_update(e["id"], state="cancelled")
+        for t in db.tasks(ref=str(e["id"]), kind="send_email", states=db.TASK_OPEN):
+            jq.cancel_task(t["id"], "You cancelled the application")
     db.app_update(aid, state="cancelled", finished=db.now())
+    db.approval_add("cancel", "granted", ref=aid, via=via(request), info={"from_state": a["state"]})
+    apply_bot.Trace(aid)("cancelled", f"You cancelled this application ({via(request)})")
     db.add_event(a["job_id"], "apply:cancelled", "")
     return {"ok": True}
 
@@ -601,28 +906,269 @@ def app_shot(aid: int):
     return FileResponse(a["screenshot"], media_type="image/jpeg")
 
 
+def app_trace_doc(aid):
+    """The full record of one application: every step, every permission, every email and task."""
+    a = _app(aid)
+    row = db.get_job(a["job_id"]) or {}
+    emails = db.q("SELECT id, to_addr, subject, body, attachments, state, approval_id, approved_hash, "
+                  "message_id, error, created, updated, sent_at FROM emails WHERE app_id=%s ORDER BY id", (aid,))
+    perms = []
+    if a.get("approval_id"):
+        perms.append(db.approval_get(a["approval_id"]))
+    perms += db.q("SELECT * FROM approvals WHERE ref=%s AND action IN ('submit','answers','retry','cancel') "
+                  "ORDER BY id", (str(aid),))
+    for e in emails:
+        perms += db.q("SELECT * FROM approvals WHERE ref=%s AND action='send_email' ORDER BY id", (str(e["id"]),))
+    tasks = db.tasks(ref=str(aid), limit=50) + [t for e in emails for t in db.tasks(ref=str(e["id"]), kind="send_email")]
+    return {"application": {k: v for k, v in a.items() if k != "trace"},
+            "job": {"id": row.get("id"), "title": row.get("title"), "company": row.get("company"),
+                    "url": row.get("url"), "apply_method": row.get("apply_method"),
+                    "apply_target": row.get("apply_target")},
+            "trace": a.get("trace") or [], "permissions": [p for p in perms if p],
+            "emails": emails, "tasks": sorted(tasks, key=lambda t: t["id"])}
+
+
+@api.get("/apps/{aid}/trace")
+def app_trace(aid: int):
+    return app_trace_doc(aid)
+
+
+@api.get("/apps/{aid}/trace.json")
+def app_trace_file(aid: int):
+    doc = app_trace_doc(aid)
+    return Response(json.dumps(doc, indent=2, ensure_ascii=False, default=str), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="application_{aid}_trace.json"'})
+
+
+# ---------------- emails (drafted by the AI, sent only with your approval) ----------------
+def _email(eid):
+    e = db.email_get(eid)
+    if not e:
+        raise HTTPException(404, "Email not found")
+    return e
+
+
+@api.get("/emails")
+def emails_list(state: str = ""):
+    rows = db.emails(tuple(state.split(",")) if state else None)
+    for r in rows:
+        r["body"] = (r.get("body") or "")[:300]
+    return rows
+
+
+@api.get("/emails/{eid}")
+def email_detail(eid: int):
+    e = _email(eid)
+    e["attachments"] = [{"i": i, "name": a["name"], "exists": Path(a["path"]).exists()}
+                        for i, a in enumerate(e.get("attachments") or [])]
+    e["mail"] = mailer.public()
+    e["permissions"] = db.q("SELECT * FROM approvals WHERE ref=%s AND action='send_email' ORDER BY id", (str(eid),))
+    return e
+
+
+@api.get("/emails/{eid}/attachment/{i}")
+def email_attachment(eid: int, i: int):
+    e = _email(eid)
+    att = (e.get("attachments") or [])
+    if i >= len(att) or not Path(att[i]["path"]).exists():
+        raise HTTPException(404, "Attachment not found")
+    return FileResponse(att[i]["path"], filename=att[i]["name"])
+
+
+def _value_error(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+
+
+@api.put("/emails/{eid}")
+def email_edit(eid: int, body: EmailIn, request: Request):
+    _email(eid)
+    return _value_error(mailer.edit, eid, body.to, body.subject, body.body, via(request))
+
+
+@api.post("/emails/{eid}/approve")
+def email_approve(eid: int, request: Request):
+    _email(eid)
+    out = _value_error(mailer.approve, eid, via(request))
+    return out | {"message": "Approved: the mail worker sends it now"}
+
+
+@api.post("/emails/{eid}/cancel")
+def email_cancel(eid: int, request: Request):
+    _email(eid)
+    return _value_error(mailer.cancel, eid, via(request))
+
+
+@api.get("/mail/settings")
+def mail_settings():
+    return mailer.public()
+
+
+@api.put("/mail/settings")
+def mail_settings_put(body: dict, request: Request):
+    out = _value_error(mailer.save, body)
+    db.approval_add("mail_settings", "granted", ref=out.get("address"), via=via(request),
+                    info={"address": out.get("address"), "server": f"{out.get('smtp_host')}:{out.get('smtp_port')}",
+                          "password_changed": bool(str(body.get("app_password") or "").strip())})
+    return out
+
+
+@api.post("/mail/test")
+def mail_test(request: Request):
+    try:
+        return mailer.send_test(via(request))
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+    except Exception as ex:  # noqa: BLE001 - show the SMTP error in the app
+        raise HTTPException(400, f"Sending failed: {type(ex).__name__}: {ex}")
+
+
+# ---------------- your permissions ----------------
+PERMS = {
+    "auto_search": ("Search job sites automatically",
+                    "Every few hours (Settings: schedule) JobBot reads the public job listings. It only reads.",
+                    "permissions", True),
+    "auto_analyze": ("Let the AI analyse new jobs a search finds",
+                     "Runs on this laptop with Ollama. Nothing leaves the laptop.", "permissions", True),
+    "auto_tailor": ("Tailor your resume + cover letter for the best matches",
+                    "Writes files on this laptop for the top matches of each search. You can edit them.",
+                    "permissions", True),
+    "ai_answers": ("Let the AI answer open questions on application forms",
+                   "Only from your resume. In 'check first' mode you see every answer before anything is "
+                   "submitted.", "apply", True),
+}
+ALWAYS_ASK = [
+    "Applying to a job: you pick the jobs and tick the permission box. In 'check first' mode you also "
+    "approve each filled form before it is submitted.",
+    "Sending an email: you approve the exact email (recipient, subject, text and attachments). Any change "
+    "afterwards needs a new approval.",
+    "Adding search keywords the AI suggests.",
+    "Changing these switches (every change is recorded below, with the device it came from).",
+]
+NEVER = ["Logging in to job sites (LinkedIn, Naukri, Workday…)", "Solving CAPTCHAs",
+         "Inventing experience, skills or answers",
+         "Emailing an address that isn't in the job posting or typed by you",
+         "Sending your data anywhere except the job site or address you approved (the AI runs locally)"]
+
+
+@api.get("/permissions")
+def permissions_get():
+    c = cfg()
+    return {"switches": [{"key": k, "title": t, "detail": d,
+                          "on": bool((c.get(sec) or {}).get(k, dflt))} for k, (t, d, sec, dflt) in PERMS.items()],
+            "always_ask": ALWAYS_ASK, "never": NEVER,
+            "max_per_day": c.get("apply", {}).get("max_per_day", 15),
+            "log": db.approvals(150) if db.configured() else []}
+
+
+@api.put("/permissions")
+def permissions_put(body: dict, request: Request):
+    c = cfg()
+    for k, v in body.items():
+        if k not in PERMS:
+            continue
+        sec, on = PERMS[k][2], bool(v)
+        if bool((c.get(sec) or {}).get(k, PERMS[k][3])) == on:
+            continue
+        write_settings(sec, {k: on})
+        db.approval_add("permission", "granted" if on else "revoked", ref=k, via=via(request),
+                        info={"switch": PERMS[k][0]})
+        jq.emit("approval", f"You turned {'on' if on else 'off'}: {PERMS[k][0]}")
+    return permissions_get()
+
+
+def inbox_items():
+    """Everything waiting for you."""
+    items = []
+    for a in db.apps(("review", "needs_you", "email_review", "failed"), limit=100):
+        e = db.q1("SELECT id, to_addr, subject, state FROM emails WHERE app_id=%s ORDER BY id DESC LIMIT 1",
+                  (a["id"],)) if a.get("method") == "email" else None
+        kind = {"review": "submit", "needs_you": "answers", "email_review": "email", "failed": "failed"}[a["state"]]
+        items.append({"type": kind, "app_id": a["id"], "job_id": a["job_id"], "title": a["title"],
+                      "company": a["company"], "method": a.get("method"), "error": a.get("error"),
+                      "missing": a.get("missing") or [], "email": e,
+                      "ts": a.get("finished") or a.get("approved_at")})
+    s = db.q1("SELECT id, result, finished FROM tasks WHERE kind='suggest' AND state='done' ORDER BY id DESC LIMIT 1")
+    if s and (s.get("result") or {}).get("keywords") and not db.q1(
+            "SELECT id FROM approvals WHERE action='keywords' AND ref=%s", (str(s["id"]),)):
+        items.append({"type": "keywords", "task_id": s["id"], "keywords": s["result"]["keywords"],
+                      "why": s["result"].get("why", ""), "ts": s["finished"]})
+    return items
+
+
+@api.get("/inbox")
+def inbox():
+    items = inbox_items()
+    lsum = learning.summary()
+    return {"items": items, "lessons_pending": lsum["pending"]}
+
+
+@api.get("/approvals")
+def approvals_list(limit: int = 150, action: str = ""):
+    return db.approvals(min(limit, 1000), action or None)
+
+
+# ---------------- AI keyword suggestions (only used after you approve them) ----------------
+@api.post("/queries/suggest")
+def queries_suggest():
+    return {"task_id": enqueue("suggest", "Suggest search keywords", {}, urgent=True)}
+
+
+@api.post("/queries/approve")
+def queries_approve(body: KeywordsIn, request: Request):
+    t = db.task_get(body.task_id)
+    if not t or t["kind"] != "suggest":
+        raise HTTPException(404, "Suggestion not found")
+    add = [k.strip().lower() for k in body.keywords if 2 < len(k.strip()) < 50]
+    c = cfg()
+    current = list(c["search"].get("keywords") or [])
+    new = [k for k in dict.fromkeys(add) if k not in {x.lower() for x in current}]
+    if new:
+        put_settings({"search": {"keywords": current + new}})
+    db.approval_add("keywords", "granted" if new else "denied", ref=body.task_id, via=via(request),
+                    info={"added": new, "suggested": (t.get("result") or {}).get("keywords")})
+    return {"ok": True, "added": new, "keywords": current + new}
+
+
+@api.post("/queries/dismiss")
+def queries_dismiss(body: KeywordsIn, request: Request):
+    db.approval_add("keywords", "denied", ref=body.task_id, via=via(request))
+    return {"ok": True}
+
+
 # ---------------- skills, history ----------------
 @api.get("/skills")
 def skills_get(days: int = 7):
     import skills
     rep = db.skill_report_latest()
     try:
-        live, n = skills.gap_stats(utils.load_resume(cfg()["profile"]["resume_file"]), days)
+        live_, n = skills.gap_stats(utils.load_resume(cfg()["profile"]["resume_file"]), days)
     except FileNotFoundError:
-        live, n = [], 0
-    return {"report": rep, "live": live[:15], "jobs": n, "days": days}
+        live_, n = [], 0
+    return {"report": rep, "live": live_[:15], "jobs": n, "days": days}
 
 
 @api.post("/skills/refresh")
 def skills_refresh(days: int = 7):
-    import skills
-    return runner.start("skills", "Skills report",
-                        lambda log, stop, rid: bool(skills.make_report(cfg(), bot.make_llm(cfg()), days, log)))
+    return {"ok": True, "task_id": enqueue("skills", "Skills study plan", {"days": days}, urgent=True)}
 
 
 @api.get("/runs")
 def runs_list():
     return db.runs(40)
+
+
+@api.get("/runs/{rid}")
+def run_detail(rid: int):
+    r = db.q1("SELECT * FROM runs WHERE id=%s", (rid,))
+    if not r:
+        raise HTTPException(404, "Run not found")
+    r["counters"] = jq.run_get(rid) if jq.ok() else {}
+    r["task_counts"] = db.task_counts(rid)
+    r["tasks"] = db.tasks(run_id=rid, limit=300)
+    return r
 
 
 @api.get("/runs/{rid}/logs")
@@ -682,7 +1228,7 @@ EDITABLE = {
     "jobspy": ["enabled"],
     "profile": ["years_experience"],
     "applicant": APPLICANT,
-    "apply": ["max_per_day", "ai_answers", "headless"],
+    "apply": ["max_per_day", "headless"],
 }
 
 
@@ -811,8 +1357,27 @@ def mini_status():
 def mini_train(body: TrainIn):
     host = cfg()["ollama"]["host"]
     epochs = max(1, min(body.epochs, 6))
-    return runner.start("train", f"Train {trainer.NAME}",
-                        lambda log, stop, rid: trainer.train(host, log, stop, epochs))
+
+    def fn(log, stop, rid):
+        held = False
+        if jq.ok():                       # the GPU can't train and run the AI workers at once
+            jq.hold("ai", True, "Paused: the GPU is training jobbot-mini")
+            held = True
+            log("Pausing the AI workers while training (their current task finishes first)…")
+            for _ in range(900):
+                if not any(w.get("pool") == "ai" and w.get("state") == "busy" for w in jq.workers()):
+                    break
+                if stop.is_set():
+                    raise bot.Stopped()
+                time.sleep(1)
+        try:
+            return trainer.train(host, log, stop, epochs)
+        finally:
+            if held:
+                jq.hold("ai", False)
+                log("AI workers resumed")
+
+    return runner.start("train", f"Train {trainer.NAME}", fn)
 
 
 @api.post("/mini/use")
@@ -838,23 +1403,65 @@ def ping():
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
 
 
-# ---------------- scheduled runs + apply queue ----------------
+# ---------------- startup: Redis, workers, then the schedule ----------------
+def boot():
+    """Start Redis, retire workers of the previous server, re-queue unfinished work, start workers."""
+    c = cfg()
+    BOOT["state"] = "starting"
+    try:
+        if not services.ensure_redis(c, boot_log):
+            BOOT["state"] = "error"
+            return
+        jq.server_beat()
+        gen = jq.new_generation()
+        services.wait_old_workers(gen, boot_log)
+        if db.configured():
+            jq.rebuild_queues(boot_log)
+            pipeline.active_run()             # closes runs a crash left "running" with nothing to do
+        services.start_workers(c, gen, boot_log)
+        BOOT["state"] = "ready"
+        jq.emit("control", "JobBot server started")
+    except Exception as e:  # noqa: BLE001
+        BOOT["state"] = "error"
+        boot_log(f"Startup problem: {type(e).__name__}: {e}")
+        traceback.print_exc()
+
+
 def scheduler():
+    last_reap, redis_fail = 0.0, 0
     while True:
-        time.sleep(30)
+        time.sleep(15)
         try:
-            if not db.configured() or runner.busy():
+            c = cfg()
+            if not jq.ok():
+                redis_fail += 1
+                if redis_fail >= 2:           # really down (not a hiccup): bring everything back
+                    boot_log("Redis is not answering: starting it again")
+                    boot()
                 continue
-            hours = float(cfg().get("schedule", {}).get("auto_run_every_hours") or 0)
+            redis_fail = 0
+            if BOOT["state"] == "error":
+                boot()
+                continue
+            jq.server_beat()
+            services.watch_workers(c, boot_log)
+            if not db.configured():
+                continue
+            if time.time() - last_reap > 30:
+                jq.reap_orphans()
+                last_reap = time.time()
+            hours = float(c.get("schedule", {}).get("auto_run_every_hours") or 0)
+            if hours <= 0 or not pipeline.perm(c, "auto_search"):
+                continue
             last = load_state().get("last_auto_run")
-            due = hours > 0 and (not last or (datetime.now() - datetime.strptime(
-                last, "%Y-%m-%d %H:%M:%S")).total_seconds() >= hours * 3600)
+            due = not last or (datetime.now() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
+                               ).total_seconds() >= hours * 3600
             if due:
                 save_state(last_auto_run=now())
-                runner.start("run", "Scheduled: find & analyse jobs",
-                             lambda log, stop, rid: bot.cmd_run(cfg(), log, stop, rid))
-            else:
-                kick_apply_queue()
+                try:
+                    pipeline.start_run(c, "schedule")
+                except pipeline.Busy:
+                    pass
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
@@ -926,6 +1533,7 @@ def print_banner(port):
     except Exception:  # noqa: BLE001
         pass
     print(f"  Login link: {login}")
+    print("  Live view on this laptop:  python worker.py --watch   (or watch.bat)")
     print("=" * 64 + "\n")
 
 
@@ -952,6 +1560,7 @@ if __name__ == "__main__":
         except Exception as e:  # noqa: BLE001
             print(f"Database problem: {e}")
     print_banner(port)
+    threading.Thread(target=boot, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=trainer.environment, daemon=True).start()  # slow torch import, done early
     uvicorn.run(app, host=host, port=port, log_level="warning")
