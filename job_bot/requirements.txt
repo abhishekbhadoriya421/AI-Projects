@@ -1,0 +1,5 @@
+requests
+pyyaml
+pypdf
+python-docx
+# optional, for Indeed/LinkedIn/Naukri:  python-jobspy

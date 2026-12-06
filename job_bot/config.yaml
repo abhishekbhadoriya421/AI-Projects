@@ -1,0 +1,40 @@
+# ---------------- Job Bot configuration ----------------
+
+ollama:
+  host: http://localhost:11434
+  # Best fit for a GTX 1650 (4 GB) + 6 GB RAM:
+  #   qwen2.5:7b  -> best writing quality (already installed), slower (part CPU)
+  #   qwen3:4b-instruct -> fits fully on GPU, fast, no "thinking"  (ollama pull qwen3:4b-instruct)
+  #   (plain qwen3:4b always "thinks" first: slow, and it breaks JSON output)
+  model: qwen3:4b-instruct
+  num_ctx: 8192 # context window; lower to 4096 if you run out of memory
+  temperature: 0.3
+  timeout: 900 # seconds per request (CPU offload can be slow)
+  think: null # only for thinking models; leave null for instruct models
+
+profile:
+  resume_file: my_resume.md # .md / .txt / .pdf / .docx (a full path also works)
+
+search:
+  keywords: ["node.js developer", "typescript developer", "backend developer", "full stack developer"]
+  # Job is kept if its location contains any of these (case-insensitive).
+  # Leave empty [] to keep everything.
+  locations: ["india", "worldwide", "anywhere", "asia", "apac", "delhi", "ncr", "gurgaon", "gurugram", "noida", "faridabad"]
+  exclude_title_words: ["principal", "director", "vp ", "staff ", "head of", "intern"]
+  sources: [himalayas, jobicy, remoteok, remotive, arbeitnow] # free public job APIs
+  max_jobs_per_source: 25
+
+# Optional: Indeed / LinkedIn / Naukri / Glassdoor via the python-jobspy scraper.
+# pip install python-jobspy   (scraping may break those sites' terms; use at your own risk)
+jobspy:
+  enabled: false
+  sites: ["indeed", "linkedin", "naukri"]
+  location: "India"
+  country_indeed: "India"
+  hours_old: 72
+  results_wanted: 20
+
+matching:
+  min_score: 65 # only tailor jobs the LLM scores >= this
+  max_jobs_to_tailor: 5 # per run (each takes a few minutes on this GPU)
+  verify_no_fabrication: true
