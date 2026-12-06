@@ -791,7 +791,7 @@ views.mini = async () => {
       <div class="bar"><i style="width:${pct}%"></i></div>
       <p class="muted" style="margin-top:6px">${m.ready ? "Enough data to train." : `Needs ${m.min_examples - m.examples} more analysed job(s): the automatic search adds them.`}
         GPU: ${esc(m.env.gpu || (m.env.torch ? "none (CPU, slow)" : "PyTorch not installed"))}</p>
-      ${last ? `<p>Last training ${esc(last.finished || "")}: on <b>${last.examples}</b> jobs · score error ±${met.score_mae ?? "?"} · verdict agreement ${met.verdict_acc ?? "?"}% · valid answers ${met.valid_pct ?? "?"}%</p>` : ""}
+      ${last ? `<p>Last training ${esc(last.finished || "")}: on <b>${last.examples}</b> jobs · score error ±${met.score_mae ?? "?"} · verdict agreement ${met.verdict_acc ?? "?"}% · answered ${met.valid_pct ?? "?"}%</p>` : ""}
       ${(m.runs || []).filter((r) => r.state === "error").slice(0, 1).map((r) => `<p style="color:var(--red)">Last error: ${esc(r.metrics?.error || "")}</p>`).join("")}
       <label>Epochs</label><select id="ep" style="width:auto">${[2, 3, 4].map((n) => `<option ${n === 3 ? "selected" : ""}>${n}</option>`).join("")}</select>
       <p></p><button class="primary big" id="train" data-needs-idle ${m.ready && m.env.torch ? "" : "disabled"}>🏋️ Train jobbot-mini</button>

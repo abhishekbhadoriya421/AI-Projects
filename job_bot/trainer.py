@@ -12,8 +12,9 @@ time only on promising jobs.
 Training (only when you press "Train" in the app and confirm):
   1. unloads the Ollama models from the GPU (4 GB is not enough for both)
   2. downloads the base model once from Hugging Face (SmolLM2-360M-Instruct, Apache-2.0)
-  3. LoRA fine-tuning on the GTX 1650, then a test on held-out jobs
-  4. merges the result and imports it into Ollama as "jobbot-mini"
+  3. LoRA fine-tuning on the GTX 1650
+  4. merges the result, writes it as a GGUF file and imports it into Ollama as "jobbot-mini"
+  5. tests it through Ollama on held-out jobs (the same way pre-screening calls it)
 """
 import json
 import os
@@ -133,7 +134,9 @@ def train(host, log=print, stop=None, epochs=3, lr=2e-4, min_examples=MIN_EXAMPL
         device = "cuda" if env["cuda"] else "cpu"
         log(f"Loading {BASE} on {env['gpu'] or 'CPU'} (downloads ~0.7 GB the first time)...")
         tok = AutoTokenizer.from_pretrained(BASE)
-        model = AutoModelForCausalLM.from_pretrained(BASE, dtype=torch.float32).to(device)
+        # Straight onto the GPU: this laptop has ~6 GB of RAM, a CPU copy first can run out of it.
+        model = AutoModelForCausalLM.from_pretrained(BASE, dtype=torch.float32, device_map=device,
+                                                     low_cpu_mem_usage=True)
         model.gradient_checkpointing_enable()
         model.enable_input_require_grads()
         model = get_peft_model(model, LoraConfig(
@@ -179,12 +182,6 @@ def train(host, log=print, stop=None, epochs=3, lr=2e-4, min_examples=MIN_EXAMPL
                         log(f"    epoch {ep + 1}/{epochs} step {step}/{steps_total} loss {sum(running) / len(running):.3f}")
                         running = []
 
-        log("Testing on jobs it has not seen...")
-        model.eval()
-        metrics = evaluate(model, tok, test, device)
-        log(f"    score error ±{metrics['score_mae']} · verdict agreement {metrics['verdict_acc']}% · "
-            f"valid answers {metrics['valid_pct']}%")
-
         log("Saving and importing into Ollama...")
         merged = model.merge_and_unload().half()
         mdir = OUT / "merged"
@@ -195,14 +192,15 @@ def train(host, log=print, stop=None, epochs=3, lr=2e-4, min_examples=MIN_EXAMPL
         del model, merged
         if device == "cuda":
             torch.cuda.empty_cache()
-        modelfile = OUT / "Modelfile"
-        modelfile.write_text(f'FROM {mdir.as_posix()}\nTEMPLATE """{TEMPLATE}"""\n'
-                             f'SYSTEM "{MINI_SYSTEM}"\nPARAMETER stop "<|im_end|>"\n'
-                             'PARAMETER temperature 0\nPARAMETER num_ctx 2048\n', encoding="utf-8")
-        r = subprocess.run([ollama_exe(), "create", name, "-f", str(modelfile)],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
-        if r.returncode != 0:
-            raise RuntimeError(f"ollama create failed: {(r.stderr or r.stdout)[-400:]}")
+        gguf_path = OUT / f"{name}.gguf"
+        to_gguf(mdir, gguf_path, name)
+        shutil.rmtree(mdir, ignore_errors=True)
+        import_to_ollama(gguf_path, name)
+
+        log("Testing on jobs it has not seen...")
+        metrics = evaluate(host, name, test)
+        log(f"    score error ±{metrics['score_mae']} · verdict agreement {metrics['verdict_acc']}% · "
+            f"answered {metrics['valid_pct']}%")
         metrics["examples"] = len(data)
         db.train_finish(tid, "done", metrics)
         log(f"✅ '{name}' is ready in Ollama. Turn on pre-screening in the Mini model screen if the test looks good.")
@@ -217,35 +215,143 @@ def train(host, log=print, stop=None, epochs=3, lr=2e-4, min_examples=MIN_EXAMPL
         TRAINING["on"] = False
 
 
-def evaluate(model, tok, rows, device):
+def _permute(w, n_head):
+    """HF stores q/k rows per head as [first halves | second halves]; GGUF (llama.cpp) interleaves them."""
+    return w.reshape(n_head, 2, w.shape[0] // n_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+
+
+def to_gguf(mdir, out, name=NAME):
+    """Write a merged Llama-architecture model (SmolLM2) as an F16 GGUF file.
+
+    Recent Ollama versions import safetensors folders only for their MLX engine, which does not
+    exist on Windows, so the model is converted here instead (same layout as llama.cpp's converter).
+    """
+    import gguf
+    import numpy as np
+    from safetensors.torch import load_file
     import torch
+
+    mdir = Path(mdir)
+    c = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
+    tj = json.loads((mdir / "tokenizer.json").read_text(encoding="utf-8"))
+    n_head, n_kv = c["num_attention_heads"], c.get("num_key_value_heads") or c["num_attention_heads"]
+    head_dim = c.get("head_dim") or c["hidden_size"] // n_head
+    theta = c.get("rope_theta") or (c.get("rope_parameters") or {}).get("rope_theta") or 10000.0
+    n_vocab = c["vocab_size"]
+
+    w = gguf.GGUFWriter(str(out), "llama")
+    w.add_name(name)
+    w.add_context_length(c["max_position_embeddings"])
+    w.add_embedding_length(c["hidden_size"])
+    w.add_block_count(c["num_hidden_layers"])
+    w.add_feed_forward_length(c["intermediate_size"])
+    w.add_head_count(n_head)
+    w.add_head_count_kv(n_kv)
+    w.add_rope_freq_base(float(theta))
+    w.add_layer_norm_rms_eps(float(c["rms_norm_eps"]))
+    w.add_rope_dimension_count(head_dim)
+    w.add_vocab_size(n_vocab)
+    w.add_file_type(gguf.LlamaFileType.MOSTLY_F16)
+
+    # Byte-level BPE vocabulary, special tokens marked as control tokens.
+    tokens = [f"[PAD{i}]" for i in range(n_vocab)]
+    types = [gguf.TokenType.UNUSED] * n_vocab
+    for tok, i in tj["model"]["vocab"].items():
+        if i < n_vocab:
+            tokens[i], types[i] = tok, gguf.TokenType.NORMAL
+    for a in tj.get("added_tokens", []):
+        if a["id"] < n_vocab:
+            tokens[a["id"]] = a["content"]
+            types[a["id"]] = gguf.TokenType.CONTROL if a.get("special") else gguf.TokenType.USER_DEFINED
+    ids = {a["content"]: a["id"] for a in tj.get("added_tokens", [])}
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("smollm")
+    w.add_token_list(tokens)
+    w.add_token_types(types)
+    w.add_token_merges([" ".join(m) if isinstance(m, list) else m for m in tj["model"]["merges"]])
+    w.add_bos_token_id(ids.get("<|im_start|>", c.get("bos_token_id", 1)))
+    w.add_eos_token_id(ids.get("<|im_end|>", c.get("eos_token_id", 2)))
+    w.add_pad_token_id(ids.get("<|im_end|>", c.get("pad_token_id", 2)))
+    w.add_unk_token_id(ids.get("<|endoftext|>", 0))
+    w.add_add_bos_token(False)       # the chat template already starts with <|im_start|>
+    w.add_add_eos_token(False)
+
+    names = {"input_layernorm": "attn_norm", "post_attention_layernorm": "ffn_norm",
+             "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v",
+             "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
+             "mlp.down_proj": "ffn_down"}
+    state = {}
+    for f in sorted(mdir.glob("*.safetensors")):
+        state.update(load_file(str(f)))
+    for key in sorted(state):
+        a = state.pop(key).to(torch.float32).numpy()     # pop: keep only one copy in RAM
+        if key == "model.embed_tokens.weight":
+            gname = "token_embd.weight"
+        elif key == "model.norm.weight":
+            gname = "output_norm.weight"
+        elif key == "lm_head.weight":
+            if c.get("tie_word_embeddings"):
+                continue
+            gname = "output.weight"
+        else:
+            parts = key.split(".")              # model.layers.<n>.<module...>.weight
+            if parts[:2] != ["model", "layers"] or parts[-1] != "weight":
+                continue
+            mod = ".".join(parts[3:-1])
+            if mod not in names:
+                raise RuntimeError(f"Unexpected tensor in the model: {key}")
+            gname = f"blk.{parts[2]}.{names[mod]}.weight"
+            if mod == "self_attn.q_proj":
+                a = _permute(a, n_head)
+            elif mod == "self_attn.k_proj":
+                a = _permute(a, n_kv)
+        w.add_tensor(gname, a.astype(np.float32 if a.ndim == 1 else np.float16))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return out
+
+
+def import_to_ollama(gguf_path, name=NAME):
+    modelfile = OUT / "Modelfile"
+    modelfile.write_text(f'FROM {Path(gguf_path).as_posix()}\nTEMPLATE """{TEMPLATE}"""\n'
+                         f'SYSTEM "{MINI_SYSTEM}"\nPARAMETER stop "<|im_end|>"\n'
+                         'PARAMETER temperature 0\nPARAMETER num_ctx 2048\n', encoding="utf-8")
+    r = subprocess.run([ollama_exe(), "create", name, "-f", str(modelfile)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError(f"ollama create failed: {(r.stderr or r.stdout)[-400:]}")
+
+
+def rate(host, model, job):
+    """jobbot-mini's full answer for one job: {score, verdict, shortlist_chance, summary}."""
+    r = requests.post(f"{host}/api/chat", timeout=120, json={
+        "model": model, "stream": False, "format": MINI_SCHEMA,
+        "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 300},
+        "messages": [{"role": "system", "content": MINI_SYSTEM}, {"role": "user", "content": mini_user(job)}]})
+    r.raise_for_status()
+    return json.loads(r.json()["message"]["content"])
+
+
+def evaluate(host, model, rows):
+    """Compare jobbot-mini with the big model on jobs it was not trained on."""
     errs, cerrs, agree, valid = [], [], 0, 0
     for r in rows:
-        msgs = [{"role": "system", "content": MINI_SYSTEM}, {"role": "user", "content": mini_user(r)}]
-        prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        ids = tok(prompt, return_tensors="pt", add_special_tokens=False).to(device)
-        with torch.no_grad():
-            out = model.generate(**ids, max_new_tokens=180, do_sample=False,
-                                 pad_token_id=tok.eos_token_id)
-        text = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
         try:
-            got = json.loads(text[text.find("{"): text.rfind("}") + 1])
-            valid += 1
+            got = rate(host, model, r)
             errs.append(abs(int(got["score"]) - int(r["score"])))
             cerrs.append(abs(int(got.get("shortlist_chance", 0)) - int(r.get("shortlist_chance") or 0)))
-            agree += got.get("verdict") == r.get("verdict")
-        except (ValueError, KeyError, TypeError):
+            agree += str(got.get("verdict", "")).strip().lower() == str(r.get("verdict") or "").strip().lower()
+            valid += 1
+        except (requests.RequestException, ValueError, KeyError, TypeError):
             pass
-    n = len(rows)
+    n = len(rows) or 1
     mean = lambda v: round(sum(v) / len(v), 1) if v else None
-    return {"tested": n, "valid_pct": round(100 * valid / n), "score_mae": mean(errs),
+    return {"tested": len(rows), "valid_pct": round(100 * valid / n), "score_mae": mean(errs),
             "chance_mae": mean(cerrs), "verdict_acc": round(100 * agree / n)}
 
 
 def prescreen(host, model, job):
     """Fast fit score from jobbot-mini (used only if you switched pre-screening on)."""
-    r = requests.post(f"{host}/api/chat", timeout=60, json={
-        "model": model, "stream": False, "format": MINI_SCHEMA, "options": {"temperature": 0, "num_ctx": 2048},
-        "messages": [{"role": "system", "content": MINI_SYSTEM}, {"role": "user", "content": mini_user(job)}]})
-    r.raise_for_status()
-    return max(0, min(100, int(json.loads(r.json()["message"]["content"])["score"])))
+    return max(0, min(100, int(rate(host, model, job)["score"])))

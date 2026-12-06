@@ -176,7 +176,15 @@ def setup(admin_user, admin_password, host="127.0.0.1", port=3306, database="job
     DB_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
     _local.c = None
     init()
-    return import_legacy()
+    carried = {}
+    if CARRY_FILE.exists() and not q1("SELECT id FROM jobs LIMIT 1"):
+        carried = import_all(CARRY_FILE)
+        CARRY_FILE.rename(CARRY_FILE.with_name("carry_over.imported.json"))
+    out = import_legacy()                     # no-op when the carry-over already filled the tables
+    if carried:
+        out.update(jobs=carried.get("jobs", 0), feedback=carried.get("feedback", 0),
+                   lessons=carried.get("lessons", 0), carried_over=carried)
+    return out
 
 
 def init():
@@ -439,6 +447,29 @@ def train_finish(tid, state, metrics=None):
 
 def train_runs(limit=10):
     return q("SELECT * FROM train_runs ORDER BY id DESC LIMIT %s", (limit,))
+
+
+# ---------------- moving everything to another MySQL ----------------
+CARRY_FILE = ROOT / "data" / "carry_over.json"
+CARRY_TABLES = ["jobs", "job_events", "runs", "logs", "applications", "feedback", "lessons",
+                "skill_reports", "train_runs"]
+
+
+def export_all(path=CARRY_FILE):
+    """Every table as JSON. setup() imports this file into a new, empty database."""
+    data = {t: q(f"SELECT * FROM `{t}`") for t in CARRY_TABLES}
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+    return {t: len(v) for t, v in data.items()}
+
+
+def import_all(path=CARRY_FILE):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    for t in CARRY_TABLES:
+        for r in data.get(t, []):
+            cols = ", ".join(f"`{c}`" for c in r)
+            vals = [_j(v) if isinstance(v, (dict, list)) else v for v in r.values()]
+            x(f"INSERT IGNORE INTO `{t}` ({cols}) VALUES ({', '.join(['%s'] * len(r))})", vals)
+    return {t: len(data.get(t, [])) for t in CARRY_TABLES}
 
 
 # ---------------- one-time import of the old CSV / JSON files ----------------
