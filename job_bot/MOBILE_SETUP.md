@@ -19,18 +19,28 @@ and reinstall the app from the new address.)
 
 ## 1. One-time setup on the laptop
 
-1. Install the new requirements:
+1. Install the requirements and the queue server (Redis):
    ```
    pip install -r requirements.txt
    python -m playwright install chromium
+   winget install taizod1024.redis-windows-fork
    ```
-2. Start the server: double-click **`start_server.bat`**. It shows the QR code and the login link.
+   Redis is a community Windows build of Redis. You never start it yourself: the JobBot server starts
+   it, on this laptop only (`127.0.0.1`), in memory only. Every task and step is stored in MySQL.
+2. Start the server: double-click **`start_server.bat`**. It shows the QR code and the login link,
+   starts Redis and opens a second console window, **JobBot workers**, where every step of the background
+   work is printed. Closing that window is fine: the workers restart hidden (log in `data\logs\worker.log`).
+   `watch.bat` opens a read-only console with the same live feed.
 3. **Database:** open the app. The first time, it asks for your **MySQL root password** once and
    creates a database `jobbot` with its own MySQL user. The root password is not saved.
-   (Or on the laptop: `python setup_db.py`.) Your old jobs, feedback and lessons are imported.
+   (Or on the laptop: `python setup_db.py`.) Your old jobs, feedback and lessons are imported, and so is
+   `data\carry_over.json` if it exists (a saved copy of all your data).
+   **Moving to another MySQL later:** More → **Database** → *Move everything to another MySQL*. It copies
+   every job, application, permission, email, task and AI call, then switches over.
 4. **Keep it running 24/7:** `powershell -ExecutionPolicy Bypass -File install_autostart.ps1`
    (starts hidden at every login, logs in `data\server.log`) and stop the laptop sleeping when plugged in:
    `powercfg /change standby-timeout-ac 0`.
+5. **Optional, to apply by email:** More → **Email account** (see *Applying by email* below).
 
 ## 2. On the phone
 
@@ -40,6 +50,34 @@ and reinstall the app from the new address.)
 ---
 
 ## What JobBot does now
+
+### Nothing happens without your permission
+**More → Permissions** shows what JobBot may do by itself, as switches you can turn off:
+searching on the schedule, letting the local AI analyse new jobs, tailoring resumes for the best
+matches, and letting the AI answer open questions on forms. These **always ask you**:
+- applying to a job (you tick the permission box for the jobs you picked);
+- submitting a filled form in *check first* mode (you see the screenshot first);
+- sending an email (you approve the exact email; any change afterwards needs a new approval);
+- adding search keywords the AI suggests.
+
+Every decision (given, refused or taken back) is stored in MySQL (`approvals`) with the device it came
+from, and listed under the switches.
+
+### Waiting for you
+Home shows **🔐 N things waiting for your OK**: forms to submit, questions the bot couldn't answer,
+emails to approve, keyword suggestions. Nothing in that list goes ahead until you act on it.
+
+### See everything: the Live tab
+- **Workers:** what each background worker is doing right now, and its current step.
+- **Queues:** how many tasks wait, per kind of work.
+- **Live feed:** every step and every AI call as it happens. Tap a line to open its task.
+- **Task:** all its steps with timings, and every **AI call**: the exact prompt, the answer, tokens and
+  speed. More → **AI calls** lists them all.
+- **⏸ Pause** stops new work starting; **Cancel** on a task stops it within about a second, even in the
+  middle of an AI answer. *Workers: how many run at once* changes the number of parallel workers.
+
+Several tasks run at the same time: searches on 4 workers, forms in 2 browsers, emails, and one AI task
+(the GPU has room for one model). The first analysis starts while the searches are still running.
 
 ### Automatic search every 5 hours
 Searches the job sites, skips jobs you've already seen, and for **every new job** writes:
@@ -73,6 +111,30 @@ At most 15 applications are submitted per day (Settings).
 **Before your first bulk apply:** Settings → **Apply profile**: notice period, expected salary, and
 common answers such as `sponsorship = No`, `relocate = Yes`.
 
+Before applying, each job shows **how** it can be applied to: a form JobBot can fill, an email address the
+posting gives, or *apply yourself* (LinkedIn, Naukri, Workday and other sites that need your login are
+never automated; they are listed for you with the link).
+
+### Applying by email
+Some postings say "send your CV to jobs@company.com". For those, the AI writes a short email from your
+resume and the posting, and JobBot attaches your tailored resume PDF. Then it waits:
+1. You read it in the app (**Waiting for you → Read & approve**) and change anything.
+2. **Approve** records your permission with a fingerprint of that exact email (recipient, subject, text,
+   attachments). If anything changes afterwards, it is not sent until you approve again.
+3. The email goes out from **your own mailbox**, so a copy is in your Sent folder.
+
+Set it up once in More → **Email account**: your Gmail address and a Google **app password**
+(Google Account → Security → 2-Step Verification → App passwords). The password stays on the laptop
+(`data\mail.json`). *Send me a test email* sends only to yourself. Emails count toward the daily limit.
+The AI never adds skills or numbers that aren't in your resume: sentences that do are removed, and the
+record of the application says which.
+
+### The record of each application
+Open a job → the application → **📜 Full application trace**: every step JobBot took for you (pages
+opened, each field filled and where the value came from, AI answers, screenshots, the submit and the
+site's confirmation, or the email and its sending), every permission you gave for it, and its background
+tasks. **⬇ Download JSON** saves the same record. It is stored in MySQL (`applications.trace`).
+
 ### Skills to study
 The **Skills** tab counts the skills recent jobs ask for that your resume doesn't have (weighted toward
 jobs you nearly match) and, once a day, writes a study plan: what to start with, a small project that
@@ -80,9 +142,10 @@ builds on your existing projects, and roughly how many hours.
 
 ### Everything is saved in MySQL
 Database `jobbot`: `jobs` (every job with its analysis), `job_events` (each job's history: found,
-scored, tailored, approved, submitted…), `runs`, `logs` (every log line of every run), `applications`,
-`feedback`, `lessons`, `skill_reports`, `train_runs`. In the app: **More → History & logs**, and the
-**History** tab on each job.
+scored, tailored, approved, submitted…), `runs`, `logs` (every log line of every run), `applications`
+(with the step-by-step `trace`), `tasks` (every background task and its steps), `llm_calls` (every AI
+prompt and answer), `approvals` (your decisions), `emails`, `feedback`, `lessons`, `skill_reports`,
+`train_runs`. In the app: **More → History & logs**, the **Live** tab, and the **History** tab on each job.
 
 ### jobbot-mini: a model trained on this laptop
 **More → My mini model.** A small model (SmolLM2-360M) **fine-tuned on your GTX 1650** from the big
@@ -90,7 +153,9 @@ model's analyses of your jobs, leaving out scores you marked 👎. It rates a jo
 once you switch it on it **pre-screens** new jobs and the big model only analyses the promising ones.
 - Needs 40 analysed jobs (the automatic search collects them in a day or two).
 - Only trains when you press **Train** and confirm. It downloads the base model once (~0.7 GB) and
-  takes about 10–40 minutes; Ollama is paused on the GPU meanwhile.
+  takes about 10–40 minutes; the AI and form workers pause meanwhile (the GPU can't do both).
+- Needs about **2 GB of free RAM**: close VS Code and other heavy apps first. With less, training stops
+  with a memory error and nothing else is affected.
 - After training you see how close it is to the big model on jobs it hasn't seen. You decide whether
   to switch pre-screening on.
 
@@ -147,4 +212,8 @@ then **Shell → git pull** on the laptop.
 | Lost or leaked the token | Delete `data\token.txt` and restart the server: a new token, old devices logged out |
 | Code tab says "only through Tailscale" | Open the app from the `https://…ts.net` address, not the Wi-Fi `http://10…` one |
 | An application keeps "needing you" | The form has a CAPTCHA, a login or custom widgets: tap **Open form ↗** and finish it yourself |
-| A run is slow | Normal on this laptop: about 30 s per analysed job, a few minutes per tailored job |
+| A run is slow | Normal: 20–45 s per analysed job on the GPU, 1–2 min per tailored job. If it's minutes per job, the model isn't fully on the GPU: check `num_gpu: 99` in `config.yaml` and that nothing else uses the GPU |
+| Live says "Queue (Redis) not running" | `winget install taizod1024.redis-windows-fork`, then restart the server (it starts Redis itself) |
+| Workers say "paused" | Someone tapped ⏸ Pause on Live (tap Resume), or the GPU is training jobbot-mini |
+| "Can't reach the database" | The MySQL service is stopped (Windows Services → `MySQL94` → Start), or set up / move the database: More → Database |
+| An email wasn't sent: "changed after you approved it" | Something changed the email after your approval. Read it again and approve it |

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#101114">
+<title>Work Anywhere</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <select id="project" aria-label="Project folder"></select>
+  <div id="limit" title="Claude usage in the current 5-hour window"></div>
+</header>
+
+<main>
+  <!-- Claude -->
+  <section id="v-claude" class="view">
+    <div class="bar">
+      <button id="btn-chats" class="ghost">☰ Chats</button>
+      <span id="chat-title" class="grow ellipsis">New task</span>
+      <button id="btn-new" class="ghost">＋ New</button>
+    </div>
+    <div id="chat-list" class="hidden"></div>
+    <div id="msgs"></div>
+    <form id="composer">
+      <textarea id="prompt" rows="2" placeholder="Tell Claude what to do…"></textarea>
+      <div class="row">
+        <select id="mode" aria-label="What Claude may do">
+          <option value="plan">Plan only (no changes)</option>
+          <option value="edit">Edit files</option>
+          <option value="full">Full access (edit + run commands)</option>
+        </select>
+        <button type="button" id="btn-stop" class="danger hidden">■ Stop</button>
+        <button type="submit" id="btn-send" class="primary">Send ➤</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Files -->
+  <section id="v-files" class="view hidden">
+    <div class="bar">
+      <div id="crumbs" class="grow ellipsis"></div>
+      <button id="btn-find" class="ghost">🔍</button>
+    </div>
+    <input id="find" class="hidden" placeholder="Find a file by name…">
+    <div id="tree"></div>
+    <div id="viewer" class="hidden">
+      <div class="bar">
+        <button id="btn-back" class="ghost">‹ Back</button>
+        <span id="file-name" class="grow ellipsis"></span>
+        <button id="btn-askfile" class="ghost">Ask Claude</button>
+      </div>
+      <div id="file-body"></div>
+    </div>
+  </section>
+
+  <!-- Changes -->
+  <section id="v-changes" class="view hidden">
+    <div class="bar"><span class="grow">Changes not yet committed</span><button id="btn-refresh" class="ghost">⟳</button></div>
+    <div id="changes"></div>
+    <div id="diff" class="hidden">
+      <div class="bar"><button id="btn-dback" class="ghost">‹ Back</button><span id="diff-name" class="grow ellipsis"></span></div>
+      <pre id="diff-body"></pre>
+    </div>
+  </section>
+</main>
+
+<nav>
+  <button data-view="claude" class="on">✦<span>Claude</span></button>
+  <button data-view="files">▤<span>Files</span></button>
+  <button data-view="changes">±<span>Changes</span></button>
+</nav>
+
+<div id="login" class="hidden">
+  <h1>Work Anywhere</h1>
+  <p>Open the link shown on the laptop (scan its QR code), or paste the access token from <code>work_anywhere\config.json</code>.</p>
+  <input id="token" placeholder="Access token">
+  <button id="btn-login" class="primary">Connect</button>
+</div>
+<div id="toast" class="hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
