@@ -7,7 +7,7 @@ ollama:
   #   qwen3:4b-instruct -> fits fully on GPU, fast, no "thinking"  (ollama pull qwen3:4b-instruct)
   #   (plain qwen3:4b always "thinks" first: slow, and it breaks JSON output)
   model: qwen3:4b-instruct
-  num_ctx: 8192 # context window; lower to 4096 if you run out of memory
+  num_ctx: 6144 # 6144 lets more of the model fit in the GTX 1650; 8192 spills to CPU
   temperature: 0.3
   timeout: 900 # seconds per request (CPU offload can be slow)
   think: null # only for thinking models; leave null for instruct models
@@ -38,3 +38,11 @@ matching:
   min_score: 65 # only tailor jobs the LLM scores >= this
   max_jobs_to_tailor: 5 # per run (each takes a few minutes on this GPU)
   verify_no_fabrication: true
+
+# ---------------- Phone / web app server ----------------
+server:
+  host: 0.0.0.0   # 0.0.0.0 = reachable from your phone (Wi-Fi + Tailscale); 127.0.0.1 = laptop only
+  port: 8000
+
+schedule:
+  auto_run_every_hours: 0   # e.g. 6 = search & tailor automatically every 6 hours (0 = off)

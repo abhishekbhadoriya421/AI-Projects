@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1117">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>JobBot</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img src="/icons/icon-192.png" alt=""><span>JobBot</span></div>
+    <div class="conn" id="conn" title="Connection to your laptop"><span class="dot"></span><span id="connText">…</span></div>
+  </header>
+
+  <div id="offline" class="banner hidden">Can't reach your laptop. Check that it's on and connected (Tailscale / Wi-Fi).</div>
+
+  <main id="view"></main>
+
+  <nav class="tabbar" id="tabbar">
+    <a href="#home" data-tab="home"><span class="ico">🏠</span><span>Home</span></a>
+    <a href="#jobs" data-tab="jobs"><span class="ico">💼</span><span>Jobs</span></a>
+    <a href="#chat" data-tab="chat"><span class="ico">⌨️</span><span>Terminal</span></a>
+    <a href="#learn" data-tab="learn"><span class="ico">🧠</span><span>Learn</span><b class="badge hidden" id="learnBadge"></b></a>
+    <a href="#settings" data-tab="settings"><span class="ico">⚙️</span><span>Settings</span></a>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

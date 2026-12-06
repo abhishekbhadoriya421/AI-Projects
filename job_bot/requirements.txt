@@ -2,4 +2,8 @@ requests
 pyyaml
 pypdf
 python-docx
+fastapi
+uvicorn[standard]
+qrcode
+pillow
 # optional, for Indeed/LinkedIn/Naukri:  python-jobspy

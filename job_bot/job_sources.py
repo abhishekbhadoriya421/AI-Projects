@@ -113,7 +113,7 @@ SOURCES = {"remotive": remotive, "remoteok": remoteok, "arbeitnow": arbeitnow,
            "jobicy": jobicy, "himalayas": himalayas}
 
 
-def search_jobs(cfg):
+def search_jobs(cfg, log=print):
     s = cfg["search"]
     jobs = []
     for kw in s["keywords"]:
@@ -121,17 +121,17 @@ def search_jobs(cfg):
             try:
                 found = [j for j in SOURCES[name](kw, s.get("max_jobs_per_source", 25))
                          if relevant(kw, j["title"], j["description"][:3000])]
-                print(f"  {name:10s} '{kw}': {len(found)} jobs")
+                log(f"  {name:10s} '{kw}': {len(found)} jobs")
                 jobs += found
             except Exception as e:
-                print(f"  {name:10s} '{kw}': failed ({e})")
+                log(f"  {name:10s} '{kw}': failed ({e})")
         if cfg.get("jobspy", {}).get("enabled"):
             try:
                 found = jobspy_search(kw, cfg["jobspy"])
-                print(f"  jobspy     '{kw}': {len(found)} jobs")
+                log(f"  jobspy     '{kw}': {len(found)} jobs")
                 jobs += found
             except Exception as e:
-                print(f"  jobspy     '{kw}': failed ({e})")
+                log(f"  jobspy     '{kw}': failed ({e})")
 
     locs = [l.lower() for l in s.get("locations") or []]
     bad = [w.lower() for w in s.get("exclude_title_words") or []]

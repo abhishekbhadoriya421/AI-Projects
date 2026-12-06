@@ -67,6 +67,26 @@ class OllamaClient:
         content = r.json()["message"]["content"]
         return THINK_RE.sub("", content, count=1).strip()
 
+    def stream_chat(self, messages, model=None):
+        """Yield text chunks as the model generates them (for the chat terminal)."""
+        payload = {"model": model or self.model, "messages": messages, "stream": True,
+                   "options": {"num_ctx": self.num_ctx, "temperature": 0.7}}
+        with requests.post(f"{self.host}/api/chat", json=payload, stream=True,
+                           timeout=self.timeout) as r:
+            if r.status_code != 200:
+                raise OllamaError(f"Ollama returned {r.status_code}: {r.text[:300]}")
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                data = json.loads(line)
+                if data.get("error"):
+                    raise OllamaError(data["error"])
+                chunk = data.get("message", {}).get("content", "")
+                if chunk:
+                    yield chunk
+                if data.get("done"):
+                    break
+
     def ask(self, system, user, temperature=None):
         return self.chat([{"role": "system", "content": system},
                           {"role": "user", "content": user}], temperature=temperature)

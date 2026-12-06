@@ -1,12 +1,17 @@
 """Resume loading, Markdown -> DOCX export, and the application tracker."""
 import csv
 import json
+import hashlib
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 
-TRACKER = Path("applications.csv")
-FIELDS = ["date", "status", "score", "title", "company", "location", "source", "url", "folder"]
+ROOT = Path(__file__).parent
+TRACKER = ROOT / "applications.csv"
+FIELDS = ["date", "status", "score", "title", "company", "location", "source", "url", "folder", "note"]
+STATUSES = ["ready", "applied", "interview", "offer", "rejected", "skipped"]
+_lock = threading.RLock()  # the web server and the job runner both write the tracker
 
 
 def resolve_path(path):
@@ -20,6 +25,8 @@ def resolve_path(path):
 
 def load_resume(path):
     p = resolve_path(path)
+    if not p.is_absolute():
+        p = ROOT / p
     if not p.exists():
         raise FileNotFoundError(f"Resume not found: {p.resolve()}  (set profile.resume_file in config.yaml)")
     if p.suffix.lower() == ".pdf":
@@ -65,18 +72,42 @@ def markdown_to_docx(md, out_path):
 
 
 # ---------- tracker ----------
+def job_id(url):
+    return hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
+
+
 def read_tracker():
-    if not TRACKER.exists():
-        return []
-    with TRACKER.open(newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+    with _lock:
+        if not TRACKER.exists():
+            return []
+        with TRACKER.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    for r in rows:
+        r["id"] = job_id(r["url"])
+        r.setdefault("note", "")
+    return rows
 
 
 def write_tracker(rows):
-    with TRACKER.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        w.writeheader()
-        w.writerows(rows)
+    with _lock:
+        tmp = TRACKER.with_suffix(".tmp")
+        with tmp.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore", restval="")
+            w.writeheader()
+            w.writerows(rows)
+        tmp.replace(TRACKER)
+
+
+def update_tracker(jid, **fields):
+    """Change fields of one tracker row (by job id). Returns the updated row or None."""
+    with _lock:
+        rows = read_tracker()
+        for r in rows:
+            if r["id"] == jid:
+                r.update(fields)
+                write_tracker(rows)
+                return r
+    return None
 
 
 def known_urls():
@@ -84,11 +115,13 @@ def known_urls():
 
 
 def add_to_tracker(job, status, score="", folder=""):
-    rows = read_tracker()
-    rows.append({"date": datetime.now().strftime("%Y-%m-%d"), "status": status, "score": score,
-                 "title": job["title"], "company": job["company"], "location": job["location"],
-                 "source": job["source"], "url": job["url"], "folder": str(folder)})
-    write_tracker(rows)
+    with _lock:
+        rows = [r for r in read_tracker() if r["url"] != job["url"]]  # re-tailoring replaces
+        rows.append({"date": datetime.now().strftime("%Y-%m-%d"), "status": status, "score": score,
+                     "title": job["title"], "company": job["company"],
+                     "location": job["location"], "source": job["source"], "url": job["url"],
+                     "folder": str(folder), "note": ""})
+        write_tracker(rows)
 
 
 def save_json(obj, path):
