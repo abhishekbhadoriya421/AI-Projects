@@ -130,8 +130,17 @@ def h_search(ctx):
         ctx.step(f"Asking {src} for '{kw}'…")
         if src == "jobspy":
             found = jobspy_search(kw, cfg["jobspy"])
+        elif src in ("linkedin", "naukri"):
+            try:            # these sites sometimes block automated reading: not an error, just nothing this time
+                found = [j for j in SOURCES[src](kw, s.get("max_jobs_per_source", 25),
+                                                 location=s.get("search_location", "India"))
+                         if relevant(kw, j["title"], j["description"][:3000])]
+            except RuntimeError as e:
+                ctx.step(str(e))
+                found = []
         else:
-            found = [j for j in SOURCES[src](kw, s.get("max_jobs_per_source", 25))
+            found = [j for j in SOURCES[src](kw, s.get("max_jobs_per_source", 25),
+                                               location=s.get("search_location", "India"))
                      if relevant(kw, j["title"], j["description"][:3000])]
         kept, why = filter_jobs(found, s)
         stats["found"] = len(kept)

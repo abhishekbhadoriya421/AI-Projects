@@ -27,7 +27,10 @@ search:
   # Leave empty [] to keep everything.
   locations: ["india", "worldwide", "anywhere", "asia", "apac", "delhi", "ncr", "gurgaon", "gurugram", "noida", "faridabad"]
   exclude_title_words: ["principal", "director", "vp ", "staff ", "head of", "intern"]
-  sources: [himalayas, jobicy, remoteok, remotive, arbeitnow] # free public job APIs
+  # free public job APIs + LinkedIn / Naukri public search pages (JobBot never logs in to them;
+  # you apply on LinkedIn / Naukri yourself, or email the company's HR instead)
+  sources: [linkedin, naukri, himalayas, jobicy, remoteok, remotive, arbeitnow]
+  search_location: "India" # where LinkedIn and Naukri search (e.g. "Noida", "Delhi NCR", "India")
   max_jobs_per_source: 25
 
 # Optional: Indeed / LinkedIn / Naukri / Glassdoor via the python-jobspy scraper.

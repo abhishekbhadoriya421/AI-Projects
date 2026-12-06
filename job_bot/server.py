@@ -35,10 +35,12 @@ import agent
 import apply_bot
 import db
 import ide
+import inbox as mailbox
 import jobqueue as jq
 import learning
 import mailer
 import main as bot
+import outreach
 import pipeline
 import services
 import trainer
@@ -1025,6 +1027,219 @@ def mail_test(request: Request):
         raise HTTPException(400, f"Sending failed: {type(ex).__name__}: {ex}")
 
 
+# ---------------- job emails in your inbox (read-only) ----------------
+@api.post("/mail/inbox/test")
+def inbox_test():
+    try:
+        return mailbox.test()
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+    except Exception as ex:  # noqa: BLE001 - show the IMAP error in the app
+        raise HTTPException(400, f"Inbox login failed: {type(ex).__name__}: {ex}")
+
+
+@api.post("/mail/inbox/check")
+def inbox_check(request: Request):
+    if not mailer.configured():
+        raise HTTPException(400, "Set up your email account first.")
+    if not pipeline.perm(cfg(), "read_inbox", False):
+        raise HTTPException(400, "Turn on 'Read job emails in my Gmail inbox' in Permissions first.")
+    open_ = db.tasks(kind="inbox", states=db.TASK_OPEN, limit=1)
+    if open_:
+        return {"task_id": open_[0]["id"], "message": "Already checking your inbox"}
+    save_state(last_inbox_check=now())
+    return {"task_id": enqueue("inbox", "Read job emails in your inbox", {}, urgent=True),
+            "message": "Checking your inbox (see Live)"}
+
+
+@api.get("/mail/inbox")
+def inbox_mails(kind: str = "", state: str = ""):
+    rows = db.inbox_list(tuple(kind.split(",")) if kind else ("job_alert", "reply", "interview", "rejection",
+                                                               "recruiter", "update"),
+                         tuple(state.split(",")) if state else None, limit=200)
+    return {"mails": rows, "enabled": pipeline.perm(cfg(), "read_inbox", False), "configured": mailer.configured(),
+            "last_check": load_state().get("last_inbox_check"),
+            "every_minutes": mailer.load().get("inbox_every_minutes")}
+
+
+@api.get("/mail/inbox/{mid}")
+def inbox_mail(mid: int):
+    m = db.inbox_get(mid)
+    if not m:
+        raise HTTPException(404, "Email not found")
+    m["drafts"] = db.q("SELECT id, state, subject FROM emails WHERE inbox_id=%s ORDER BY id DESC", (mid,))
+    return m
+
+
+@api.post("/mail/inbox/{mid}/done")
+def inbox_done(mid: int):
+    db.x("UPDATE inbox_mails SET state='done' WHERE id=%s", (mid,))
+    return {"ok": True}
+
+
+@api.post("/mail/inbox/{mid}/reply")
+def inbox_reply(mid: int, request: Request):
+    m = db.inbox_get(mid)
+    if not m:
+        raise HTTPException(404, "Email not found")
+    if db.blocked_address(m["from_addr"]):
+        raise HTTPException(400, "This address asked not to be emailed.")
+    db.approval_add("draft_reply", "granted", ref=mid, via=via(request), info={"to": m["from_addr"]})
+    return {"task_id": enqueue("draft_outreach", f"Reply draft: {m['from_addr'][:50]}", {"kind": "reply",
+                                                                                        "inbox_id": mid},
+                               ref=f"in{mid}", urgent=True),
+            "message": "The AI is writing a reply: it appears in Waiting for you"}
+
+
+# ---------------- email the company's HR directly, referrals ----------------
+class EmailHrIn(BaseModel):
+    to: str
+    consent: bool = False
+    contact_id: Optional[int] = None
+
+
+class ReferralIn(BaseModel):
+    name: str = ""
+    email: str = ""
+    linkedin: str = ""
+    role: str = ""
+    relation: str = ""
+    consent: bool = False
+
+
+class ContactIn(BaseModel):
+    status: Optional[str] = None
+    note: Optional[str] = None
+    email: Optional[str] = None
+    name: Optional[str] = None
+
+
+@api.get("/jobs/{jid}/contacts")
+def job_contacts(jid: str):
+    row = find_row(jid)
+    best = {"high": 0, "medium": 1, "low": 2, "guess": 3}    # addresses found on the site above guesses
+    hr = sorted(db.contacts("hr", jid), key=lambda c: (best.get(c.get("confidence"), 9), c["id"]))
+    return {"hr": hr, "referrals": db.contacts("referral", jid),
+            "people_links": outreach.people_links(row),
+            "searching": bool(db.tasks(ref=jid, kind="find_contacts", states=db.TASK_OPEN, limit=1)),
+            "mail_configured": mailer.configured()}
+
+
+@api.post("/jobs/{jid}/contacts/find")
+def job_contacts_find(jid: str):
+    row = find_row(jid)
+    return {"task_id": enqueue("find_contacts", f"Find HR email: {where(row)}", {"job_id": jid}, ref=jid,
+                               urgent=True), "message": "Looking for HR email addresses (see Live)"}
+
+
+@api.post("/jobs/{jid}/email-hr")
+def job_email_hr(jid: str, body: EmailHrIn, request: Request):
+    """Apply by emailing an address you picked: the AI drafts the email, you approve it before it is sent."""
+    if not body.consent:
+        raise HTTPException(400, "Tick the permission box to let JobBot draft this email.")
+    to = body.to.strip().lower()
+    if not apply_bot.EMAIL_RE.fullmatch(to):
+        raise HTTPException(400, "That is not a valid email address")
+    if db.blocked_address(to):
+        raise HTTPException(400, f"{to} asked not to be emailed.")
+    if not mailer.configured():
+        raise HTTPException(400, "Set up your email account first (More -> Email account).")
+    row = find_row(jid)
+    a = db.app_for_job(jid)
+    if a and a["state"] in db.APP_ACTIVE + ("needs_you",):
+        raise HTTPException(400, "An application for this job is already open: finish or cancel it first.")
+    c = db.contact_get(body.contact_id) if body.contact_id else None
+    src = (c or {}).get("source") or "typed by you"
+    app_id = db.app_create(jid, "review", "email")
+    pid = db.approval_add("apply", "granted", ref=jid, via=via(request),
+                          info={"app_id": app_id, "title": row["title"], "company": row["company"], "method": "email",
+                                "target": to, "address_source": src, "mode": "review"})
+    db.app_update(app_id, approval_id=pid)
+    if c:
+        db.contact_update(c["id"], status="drafted")
+    apply_bot.Trace(app_id)("approved", f"You chose to email {to} ({src}) from {via(request)}. Permission #{pid}. "
+                                        "You approve the email before it is sent.", target=to)
+    db.add_event(jid, "apply:approved", f"You chose to email HR at {to}")
+    tid = enqueue("draft_email", f"Email draft to HR: {where(row)}", {"app_id": app_id, "to": to},
+                  ref=str(app_id), urgent=True)
+    return {"app_id": app_id, "task_id": tid, "message": "The AI is writing the email: approve it in Waiting for you"}
+
+
+@api.post("/jobs/{jid}/referral")
+def job_referral(jid: str, body: ReferralIn, request: Request):
+    if not body.consent:
+        raise HTTPException(400, "Tick the permission box to let JobBot draft this request.")
+    if not (body.name.strip() or body.email.strip()):
+        raise HTTPException(400, "Give at least the person's name or email.")
+    em = body.email.strip().lower()
+    if em and not apply_bot.EMAIL_RE.fullmatch(em):
+        raise HTTPException(400, "That is not a valid email address")
+    if em and db.blocked_address(em):
+        raise HTTPException(400, f"{em} asked not to be emailed.")
+    row = find_row(jid)
+    cid = db.contact_add(kind="referral", job_id=jid, company=row["company"], name=body.name.strip()[:200],
+                         email=em or None, linkedin=body.linkedin.strip()[:500] or None, role=body.role.strip()[:200],
+                         relation=body.relation.strip()[:200], source="added by you", status="new")
+    db.approval_add("referral", "granted", ref=cid, via=via(request),
+                    info={"job": jid, "person": body.name, "email": em, "company": row["company"]})
+    tid = enqueue("draft_outreach", f"Referral request draft: {body.name or em} @ {row['company'][:30]}",
+                  {"kind": "referral", "contact_id": cid}, ref=f"c{cid}", urgent=True)
+    return {"contact_id": cid, "task_id": tid,
+            "message": "The AI is writing the request: see Referrals (nothing is sent until you approve)"}
+
+
+@api.get("/referrals")
+def referrals_list():
+    rows = db.contacts("referral")
+    for r in rows:
+        r["email_state"] = (db.q1("SELECT state FROM emails WHERE id=%s", (r["email_id"],)) or {}).get("state") \
+            if r.get("email_id") else None
+    return rows
+
+
+@api.put("/contacts/{cid}")
+def contact_put(cid: int, body: ContactIn):
+    c = db.contact_get(cid)
+    if not c:
+        raise HTTPException(404, "Contact not found")
+    f = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "status" in f and f["status"] not in ("new", "drafted", "sent", "replied", "referred", "no_reply",
+                                             "declined", "stopped"):
+        raise HTTPException(400, "Unknown status")
+    if f.get("email"):
+        f["email"] = f["email"].strip().lower()
+        if not apply_bot.EMAIL_RE.fullmatch(f["email"]):
+            raise HTTPException(400, "That is not a valid email address")
+    db.contact_update(cid, **f)
+    if c.get("job_id") and f.get("status"):
+        db.add_event(c["job_id"], f"referral:{f['status']}", c.get("name") or c.get("email") or "")
+    return db.contact_get(cid)
+
+
+@api.post("/contacts/{cid}/draft")
+def contact_redraft(cid: int, request: Request):
+    c = db.contact_get(cid)
+    if not c or c["kind"] != "referral":
+        raise HTTPException(404, "Referral contact not found")
+    db.approval_add("referral", "granted", ref=cid, via=via(request), info={"again": True})
+    return {"task_id": enqueue("draft_outreach", f"Referral request draft (again): {c.get('name') or c.get('email')}",
+                               {"kind": "referral", "contact_id": cid}, ref=f"c{cid}", urgent=True),
+            "message": "Writing a new draft (see Live)"}
+
+
+@api.post("/contacts/{cid}/block")
+def contact_block(cid: int, request: Request):
+    c = db.contact_get(cid)
+    if not c:
+        raise HTTPException(404, "Contact not found")
+    db.contact_update(cid, do_not_contact=1, status="stopped")
+    for e in db.q("SELECT id FROM emails WHERE to_addr=%s AND state IN ('draft','failed','approved')",
+                  ((c.get("email") or "").lower(),)):
+        db.email_update(e["id"], state="cancelled", error="Address blocked (do not contact)")
+    db.approval_add("block_contact", "granted", ref=cid, via=via(request), info={"email": c.get("email")})
+    return {"ok": True}
+
+
 # ---------------- your permissions ----------------
 PERMS = {
     "auto_search": ("Search job sites automatically",
@@ -1038,6 +1253,12 @@ PERMS = {
     "ai_answers": ("Let the AI answer open questions on application forms",
                    "Only from your resume. In 'check first' mode you see every answer before anything is "
                    "submitted.", "apply", True),
+    "read_inbox": ("Read job emails in my Gmail inbox",
+                   "Read-only, every hour (Email account). Adds jobs from LinkedIn / Naukri alerts, spots "
+                   "replies, interviews and rejections. Mail that isn't about jobs is skipped.", "permissions", False),
+    "auto_followup": ("Draft a follow-up when an application email gets no reply",
+                      "Only a draft, once per application, after the days set in Email account. You approve "
+                      "it before it is sent.", "permissions", True),
 }
 ALWAYS_ASK = [
     "Applying to a job: you pick the jobs and tick the permission box. In 'check first' mode you also "
@@ -1049,7 +1270,10 @@ ALWAYS_ASK = [
 ]
 NEVER = ["Logging in to job sites (LinkedIn, Naukri, Workday…)", "Solving CAPTCHAs",
          "Inventing experience, skills or answers",
-         "Emailing an address that isn't in the job posting or typed by you",
+         "Emailing anyone you haven't approved (HR addresses found on the company website are shown "
+         "with where they came from; you pick one and approve the email)",
+         "Emailing an address that asked not to be emailed",
+         "Scraping LinkedIn profiles or sending LinkedIn messages (it gives you the note to paste)",
          "Sending your data anywhere except the job site or address you approved (the AI runs locally)"]
 
 
@@ -1090,6 +1314,15 @@ def inbox_items():
                       "company": a["company"], "method": a.get("method"), "error": a.get("error"),
                       "missing": a.get("missing") or [], "email": e,
                       "ts": a.get("finished") or a.get("approved_at")})
+    for e in db.q("SELECT e.id, e.kind, e.to_addr, e.subject, e.state, e.error, e.job_id, e.updated, j.title, "
+                  "j.company FROM emails e LEFT JOIN jobs j ON j.id=e.job_id WHERE e.app_id IS NULL AND "
+                  "e.state IN ('draft','failed') ORDER BY e.id DESC LIMIT 50"):
+        items.append({"type": "email", "kind": e["kind"], "job_id": e["job_id"], "title": e["title"] or "",
+                      "company": e["company"] or e["to_addr"], "error": e["error"], "ts": e["updated"],
+                      "email": {k: e[k] for k in ("id", "to_addr", "subject", "state")}})
+    for mm in db.inbox_list(("interview", "reply", "recruiter", "rejection"), ("new",), limit=30):
+        items.append({"type": "mail", "mail": mm, "job_id": mm["job_id"], "title": mm["subject"],
+                      "company": mm["from_name"] or mm["from_addr"], "ts": mm["ts"]})
     s = db.q1("SELECT id, result, finished FROM tasks WHERE kind='suggest' AND state='done' ORDER BY id DESC LIMIT 1")
     if s and (s.get("result") or {}).get("keywords") and not db.q1(
             "SELECT id FROM approvals WHERE action='keywords' AND ref=%s", (str(s["id"]),)):
@@ -1474,6 +1707,29 @@ def boot():
         traceback.print_exc()
 
 
+def _minutes_since(key):
+    last = load_state().get(key)
+    if not last:
+        return 1e9
+    return (datetime.now() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
+
+
+def outreach_tick(c):
+    """Inbox reading and follow-up drafts on their own timers (only with your permissions)."""
+    try:
+        m = mailer.load()
+        every = int(m.get("inbox_every_minutes") or 0)
+        if every > 0 and pipeline.perm(c, "read_inbox", False) and mailer.configured(m) and \
+                _minutes_since("last_inbox_check") >= every and not db.tasks(kind="inbox", states=db.TASK_OPEN, limit=1):
+            save_state(last_inbox_check=now())
+            jq.enqueue("inbox", "Read job emails in your inbox", {})
+        if pipeline.perm(c, "auto_followup") and _minutes_since("last_followup_check") >= 60:
+            save_state(last_followup_check=now())
+            outreach.queue_followups(c, jq.enqueue)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
 def scheduler():
     last_reap, redis_fail = 0.0, 0
     while True:
@@ -1497,6 +1753,7 @@ def scheduler():
             if time.time() - last_reap > 30:
                 jq.reap_orphans()
                 last_reap = time.time()
+            outreach_tick(c)
             hours = float(c.get("schedule", {}).get("auto_run_every_hours") or 0)
             if hours <= 0 or not pipeline.perm(c, "auto_search"):
                 continue

@@ -150,12 +150,16 @@ class Ctx:
 # ---------------- the work loop ----------------
 def handlers():
     import apply_bot
+    import inbox
     import mailer
+    import outreach
     import pipeline
     return {"plan": pipeline.h_plan, "search": pipeline.h_search, "analyze": pipeline.h_analyze,
             "finalize": pipeline.h_finalize, "tailor": pipeline.h_tailor, "tailor_text": pipeline.h_tailor_text,
             "digest": pipeline.h_digest, "skills": pipeline.h_skills, "suggest": pipeline.h_suggest,
-            "apply": apply_bot.h_apply, "draft_email": mailer.h_draft, "send_email": mailer.h_send}
+            "apply": apply_bot.h_apply, "draft_email": mailer.h_draft, "send_email": mailer.h_send,
+            "inbox": inbox.h_inbox, "find_contacts": outreach.h_find_contacts,
+            "draft_outreach": outreach.h_draft_outreach}
 
 
 def recover(name, pool):

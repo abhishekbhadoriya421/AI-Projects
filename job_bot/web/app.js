@@ -464,6 +464,7 @@ views.job = async (id) => {
       <p class="muted">${j.has_files ? "The tailored resume below already applies these." : "Tap <b>Tailor</b> and the bot makes these changes for you."}</p></div>` : ""}
     ${a.skills_to_learn?.length ? `<div class="card"><h3 style="margin-top:0">📚 Skills to learn for jobs like this</h3>${a.skills_to_learn.map((s) => `<span class="tag">${esc(s)}</span>`).join("")} <a href="#skills" class="small">study plan ›</a></div>` : ""}
     ${appCard}${howCard}
+    <div id="outreach"></div>
     <div class="row">
       ${j.url?.startsWith("http") ? `<a class="btn" style="flex:1" href="${esc(j.url)}" target="_blank" rel="noopener">Open posting ↗</a>` : ""}
       ${!["applied", "interview", "offer"].includes(j.status) && !(ap && ["queued", "filling", "review", "submit", "submitting", "drafting", "email_review", "sending", "needs_you"].includes(ap.state)) && j.how?.method !== "manual" ? `<button class="primary" style="flex:1" id="applyOne">📤 Apply for me</button>` : ""}
@@ -549,6 +550,7 @@ views.job = async (id) => {
   if ($("#applyOne")) $("#applyOne").onclick = () => applySheet([id], [j]);
   $("#tailor").onclick = () => queued(`/jobs/${id}/tailor`, {}, "task");
   $("#reanalyse").onclick = () => queued(`/jobs/${id}/analyze`, {}, "task");
+  loadOutreach(id, j);
   updateTaskUI();
 };
 
@@ -818,7 +820,9 @@ views.more = async () => {
   view.innerHTML = `<h1>More</h1>
     ${item("#inbox", "🔐", "Waiting for you", "Forms to submit, emails to approve, questions, AI suggestions", st.inbox ? `<span class="pill pending">${st.inbox}</span>` : "")}
     ${item("#perms", "🛡", "Permissions", "What JobBot may do by itself, and every decision you made")}
-    ${item("#mail", "✉️", "Email account", "Send applications from your own mailbox (only emails you approve)")}
+    ${item("#mail", "✉️", "Email account", "Your Gmail: send applications, read job emails, follow-ups")}
+    ${item("#mails", "📬", "Job emails", "Job alerts, recruiter mails, replies, interviews from your inbox")}
+    ${item("#referrals", "🤝", "Referrals", "People you asked for a referral, their LinkedIn notes and status")}
     ${item("#skills", "📚", "Skills to study", st.skills_headline ? esc(st.skills_headline).slice(0, 80) : "What the jobs ask for that your resume doesn't list")}
     ${item("#calls", "🤖", "AI calls", "Every prompt sent to Ollama and its answer, with timings")}
     ${item("#learn", "🧠", "Learning", "Lessons from your feedback, your approval needed", st.learning?.pending ? `<span class="pill pending">${st.learning.pending}</span>` : "")}
@@ -1247,7 +1251,9 @@ views.inbox = async () => {
     if (it.type === "answers") return `<div class="card alert"><b>🙋 JobBot needs your answer</b><p style="margin:4px 0">${t}</p>
       ${it.missing?.length ? `<p class="muted">${it.missing.map(esc).join(" · ")}</p>` : it.error ? `<p class="muted">${esc(it.error)}</p>` : ""}
       <div class="row"><a class="btn primary small" href="#job/${it.job_id}">Open</a>${trace}</div></div>`;
-    if (it.type === "email") return `<div class="card alert"><b>✉️ Email waiting for your approval</b><p style="margin:4px 0">${t}</p>
+    if (it.type === "mail") return `<div class="card alert"><b>${MAIL_KIND[it.mail.kind] || "📨 Job email"}</b><p style="margin:4px 0">${esc(it.title || "")}<br><span class="muted">${esc(it.company || "")}</span></p>
+      <div class="row"><a class="btn primary small" href="#mailmsg/${it.mail.id}">Read</a></div></div>`;
+    if (it.type === "email") return `<div class="card alert"><b>✉️ ${{ followup: "Follow-up", referral: "Referral request", reply: "Reply" }[it.kind] || "Email"} waiting for your approval</b><p style="margin:4px 0">${t}</p>
       ${it.email ? `<p class="muted">To ${esc(it.email.to_addr)}: “${esc(it.email.subject)}”</p>` : ""}${it.error ? `<p class="muted">${esc(it.error)}</p>` : ""}
       <div class="row">${it.email ? `<a class="btn primary small" href="#email/${it.email.id}">Read &amp; approve</a>` : ""}${trace}</div></div>`;
     if (it.type === "failed") return `<div class="card"><b>⚠️ Application failed</b><p style="margin:4px 0">${t}</p><p class="muted">${esc(it.error || "")}</p>
@@ -1343,13 +1349,36 @@ views.mail = async () => {
       <label class="check" style="margin-top:12px"><input type="checkbox" id="mcl" ${m.attach_cover_letter ? "checked" : ""}> Also attach the cover letter PDF</label>
       <p></p><div class="row"><button class="ok" id="msave" style="flex:1">💾 Save</button><button id="mtest" style="flex:1" ${m.configured ? "" : "disabled"}>📨 Send me a test email</button></div>
       <p class="muted" style="margin-top:8px">${m.configured ? "✅ Ready. The test email goes only to your own address." : "Not set up yet."}</p>
-    </div>`;
+    </div>
+    <h2>📬 Reading job emails (read-only)</h2>
+    <div class="card">
+      <p class="muted" style="margin-top:0">Same address and app password, over IMAP. Turn it on in <a href="#perms">Permissions</a> (“Read job emails in my Gmail inbox”). Nothing in your mailbox is changed.</p>
+      <div class="row"><div style="flex:2"><label>IMAP server</label><input id="mih" value="${esc(m.imap_host)}"></div><div style="flex:1"><label>Port</label><input id="mip" value="${esc(m.imap_port)}" inputmode="numeric"></div></div>
+      <div class="row"><div style="flex:1"><label>Check every (minutes, 0 = off)</label><input id="mie" value="${esc(m.inbox_every_minutes)}" inputmode="numeric"></div><div style="flex:1"><label>Look back (days)</label><input id="mid" value="${esc(m.inbox_days)}" inputmode="numeric"></div></div>
+      <button class="small" id="mitest" style="margin-top:8px" ${m.configured ? "" : "disabled"}>🔑 Test inbox access</button>
+    </div>
+    <h2>🤝 Follow-ups and referrals</h2>
+    <div class="card">
+      <div class="row"><div style="flex:1"><label>Follow up after (days, 0 = never)</label><input id="mfd" value="${esc(m.followup_days)}" inputmode="numeric"></div><div style="flex:1"><label>Max outreach emails / day</label><input id="mom" value="${esc(m.outreach_max_per_day)}" inputmode="numeric"></div></div>
+      <label>Your college (for alumni searches)</label><input id="mcol" value="${esc(m.college || "")}" placeholder="e.g. AKTU / IIIT Delhi">
+      <label>Hunter.io API key (optional: more HR addresses) ${m.has_hunter_key ? "(saved: leave empty to keep it)" : ""}</label><input id="mhk" type="password" autocomplete="off" placeholder="${m.has_hunter_key ? "••••••••" : "free key from hunter.io"}">
+      <p class="muted" style="margin-top:8px">Follow-ups, referral requests and replies are drafts: you approve each one. Their daily limit is separate from applications.</p>
+    </div>
+    <button class="ok" id="msave2" style="width:100%;margin-top:4px">💾 Save all</button>`;
   $("#msave").onclick = async () => {
     try {
       await put("/mail/settings", { address: $("#ma").value, display_name: $("#mn").value, app_password: $("#mp").value, smtp_host: $("#mh").value,
-        smtp_port: +$("#mo").value || 587, security: $("#msec").value, attach_cover_letter: $("#mcl").checked });
+        smtp_port: +$("#mo").value || 587, security: $("#msec").value, attach_cover_letter: $("#mcl").checked,
+        imap_host: $("#mih").value, imap_port: +$("#mip").value || 993, inbox_every_minutes: $("#mie").value, inbox_days: $("#mid").value,
+        followup_days: $("#mfd").value, outreach_max_per_day: $("#mom").value, college: $("#mcol").value, hunter_api_key: $("#mhk").value });
       toast("Saved on the laptop"); views.mail();
     } catch (e) { toast(e.message, true); }
+  };
+  $("#msave2").onclick = () => $("#msave").click();
+  $("#mitest").onclick = async () => {
+    $("#mitest").disabled = true;
+    try { const r = await post("/mail/inbox/test"); toast(`Inbox OK: ${r.messages_last_7_days} email(s) in the last 7 days`); } catch (e) { toast(e.message, true); }
+    $("#mitest").disabled = false;
   };
   $("#mtest").onclick = async () => {
     if (!confirm(`Send a test email to yourself (${m.address})?`)) return;
@@ -1366,7 +1395,7 @@ views.email = async (eid) => {
   const editable = ["draft", "failed", "approved"].includes(e.state);
   view.innerHTML = `
     <a href="${e.job_id ? `#job/${e.job_id}` : "#inbox"}" class="muted" style="text-decoration:none">‹ ${e.job_id ? "Job" : "Inbox"}</a>
-    <h1>✉️ Application email</h1>
+    <h1>✉️ ${{ followup: "Follow-up email", referral: "Referral request", reply: "Reply" }[e.kind] || "Application email"}</h1>
     <div class="card"><div class="row between"><span>${esc(e.title || "")} <span class="muted">@ ${esc(e.company || "")}</span></span><span class="pill app">${esc(e.state)}</span></div>
       ${e.error ? `<p style="color:var(--yellow);margin-top:6px">${esc(e.error)}</p>` : ""}
       ${e.state === "sent" ? `<p class="muted" style="margin-top:6px">Sent ${esc(e.sent_at || "")} · Message-ID ${esc(e.message_id || "")}</p>` : ""}
@@ -1400,7 +1429,7 @@ views.email = async (eid) => {
   };
   if ($("#eredraft")) $("#eredraft").onclick = async () => { if (!confirm("Ask the AI for a new draft? This one is replaced.")) return; await queued(`/apps/${e.app_id}/retry`, {}, "#live"); };
   $("#ecancel").onclick = async () => {
-    if (!confirm("Cancel this email and its application? Nothing is sent.")) return;
+    if (!confirm(e.app_id ? "Cancel this email and its application? Nothing is sent." : "Cancel this email? Nothing is sent.")) return;
     try { await post(`/emails/${eid}/cancel`); toast("Cancelled"); views.email(eid); refreshStatus(); } catch (err) { toast(err.message, true); }
   };
 };
@@ -1432,13 +1461,153 @@ views.trace = async (aid) => {
 };
 
 // ---------------- router ----------------
+// ---------------- email HR directly + referrals (inside a job) ----------------
+const CONF = { high: "✅ found", medium: "🟡 general inbox", low: "⚪ person", guess: "❔ guess" };
+const REF_STATUS = { new: "new", drafted: "📝 drafted", sent: "📨 sent", replied: "💬 replied", referred: "🎉 referred", no_reply: "⌛ no reply", declined: "✖ declined", stopped: "⛔ do not contact" };
+async function loadOutreach(id, j) {
+  const box = $("#outreach");
+  if (!box) return;
+  let c;
+  try { c = await api(`/jobs/${id}/contacts`); } catch (e) { box.innerHTML = ""; return; }
+  const closed = ["applied", "interview", "offer", "rejected"].includes(j.status);
+  const hr = c.hr || [], refs = c.referrals || [];
+  box.innerHTML = `
+    <div class="card">
+      <div class="row between"><b>✉️ Email HR directly</b>${c.searching ? `<span class="pill pending">searching…</span>` : ""}</div>
+      <p class="muted" style="margin:6px 0">JobBot looks for an HR address in the posting and on ${esc(j.company || "the company")}'s own website. You pick one, the AI writes the email, you approve it before it goes from your Gmail.</p>
+      ${!c.mail_configured ? `<p style="color:var(--yellow)">First set up your <a href="#mail">email account</a>.</p>` : ""}
+      ${hr.length ? hr.map((h) => `<div class="row between" style="margin:6px 0;align-items:flex-start">
+          <span style="flex:1;min-width:0"><b>${esc(h.email)}</b> <span class="muted">${CONF[h.confidence] || ""}</span>${h.name ? `<br>${esc(h.name)} ${h.role ? "· " + esc(h.role) : ""}` : ""}<br><span class="muted" style="font-size:.78rem">${esc(h.source || "")}</span></span>
+          ${h.do_not_contact ? `<span class="pill rejected">blocked</span>` : !closed ? `<button class="small primary" data-hr="${esc(h.email)}" data-cid="${h.id}" data-src="${esc(h.source || "")}">Email</button>` : ""}
+        </div>`).join("") : `<p class="muted">No addresses yet.</p>`}
+      <div class="row" style="margin-top:8px">
+        <button class="small" id="findHr" ${c.searching ? "disabled" : ""}>🔎 ${hr.length ? "Search again" : "Find HR email"}</button>
+        ${!closed ? `<button class="small" id="typeHr">✏️ Type an address</button>` : ""}
+      </div>
+    </div>
+    <div class="card">
+      <b>🤝 Ask for a referral</b>
+      <p class="muted" style="margin:6px 0">Find someone at ${esc(j.company || "the company")} (alumni first: they say yes most often). Open a search, pick a person, add them below: the AI writes an email and a short LinkedIn note you paste yourself.</p>
+      <div>${c.people_links.map((l) => `<a class="btn small" style="margin:3px 3px 3px 0" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join("")}</div>
+      ${refs.length ? `<div style="margin-top:8px">${refs.map((r) => `<div class="row between" style="margin:4px 0"><span>${esc(r.name || r.email)} <span class="muted">${esc(r.role || "")}</span></span><span class="pill app">${REF_STATUS[r.status] || esc(r.status)}</span></div>`).join("")}
+        <a href="#referrals" class="small">Open Referrals ›</a></div>` : ""}
+      <button class="small" style="margin-top:8px" id="addRef">➕ Add a person</button>
+    </div>`;
+  $("#findHr").onclick = async () => { await queued(`/jobs/${id}/contacts/find`, {}); setTimeout(() => loadOutreach(id, j), 4000); };
+  const emailSheet = (to = "", cid = null, src = "typed by you") => {
+    const d = sheet(`<h2 style="margin-top:0">✉️ Email HR at ${esc(j.company || "")}</h2>
+      <label>To</label><input id="hrTo" value="${esc(to)}" inputmode="email" placeholder="careers@company.com">
+      <p class="muted">Where this address came from: ${esc(src)}</p>
+      <div class="card" style="font-size:.85rem">The AI writes a short application email from your resume and this job and attaches your tailored resume PDF. <b>Nothing is sent</b> until you read it and tap <b>Approve &amp; send</b>.</div>
+      <label class="check consent"><input type="checkbox" id="hrOk"><span>I give JobBot permission to draft an application email to this address.</span></label>
+      <div class="row" style="margin-top:12px"><button id="hrNo" style="flex:1">Cancel</button><button class="primary" id="hrGo" style="flex:2" disabled>Write the email</button></div>`);
+    $("#hrOk", d).onchange = (e) => ($("#hrGo", d).disabled = !e.target.checked);
+    $("#hrNo", d).onclick = () => d.remove();
+    $("#hrGo", d).onclick = async () => {
+      $("#hrGo", d).disabled = true;
+      try { const r = await post(`/jobs/${id}/email-hr`, { to: $("#hrTo", d).value, consent: true, contact_id: cid }); d.remove(); toast(r.message); refreshStatus(); views.job(id); }
+      catch (e) { toast(e.message, true); $("#hrGo", d).disabled = false; }
+    };
+  };
+  $$("[data-hr]").forEach((b) => (b.onclick = () => emailSheet(b.dataset.hr, +b.dataset.cid, b.dataset.src)));
+  if ($("#typeHr")) $("#typeHr").onclick = () => emailSheet();
+  $("#addRef").onclick = () => {
+    const d = sheet(`<h2 style="margin-top:0">🤝 Referral at ${esc(j.company || "")}</h2>
+      <label>Name</label><input id="rn" placeholder="Priya Sharma">
+      <label>Their role</label><input id="rr" placeholder="Senior Software Engineer">
+      <label>Email (optional: without it you only get the LinkedIn note)</label><input id="re" inputmode="email">
+      <label>LinkedIn profile link (optional)</label><input id="rl" inputmode="url">
+      <label>How you know them (optional)</label><input id="rc" placeholder="Same college (batch 2021) / ex-colleague / none">
+      <label class="check consent"><input type="checkbox" id="rok"><span>I give JobBot permission to draft a referral request to this person.</span></label>
+      <div class="row" style="margin-top:12px"><button id="rno" style="flex:1">Cancel</button><button class="primary" id="rgo" style="flex:2" disabled>Write the request</button></div>`);
+    $("#rok", d).onchange = (e) => ($("#rgo", d).disabled = !e.target.checked);
+    $("#rno", d).onclick = () => d.remove();
+    $("#rgo", d).onclick = async () => {
+      $("#rgo", d).disabled = true;
+      try {
+        const r = await post(`/jobs/${id}/referral`, { name: $("#rn", d).value, role: $("#rr", d).value, email: $("#re", d).value, linkedin: $("#rl", d).value, relation: $("#rc", d).value, consent: true });
+        d.remove(); toast(r.message); loadOutreach(id, j);
+      } catch (e) { toast(e.message, true); $("#rgo", d).disabled = false; }
+    };
+  };
+  if (c.searching) setTimeout(() => { if (location.hash === `#job/${id}`) loadOutreach(id, j); }, 5000);
+}
+
+// ---------------- Referrals: everyone you asked ----------------
+views.referrals = async () => {
+  let rows;
+  try { rows = await api("/referrals"); } catch (e) { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; return; }
+  const opts = (r) => Object.entries(REF_STATUS).map(([k, v]) => `<option value="${k}" ${r.status === k ? "selected" : ""}>${v}</option>`).join("");
+  view.innerHTML = `<a href="#more" class="muted" style="text-decoration:none">‹ More</a>
+    <h1>🤝 Referrals</h1>
+    <p class="muted">Add people from a job's page (🤝 Ask for a referral). Send the email from here after you approve it, or paste the LinkedIn note yourself. Update the status as they answer.</p>
+    ${rows.map((r) => `<div class="card">
+      <div class="row between"><b>${esc(r.name || r.email)}</b><span class="pill app">${REF_STATUS[r.status] || esc(r.status)}</span></div>
+      <p class="muted" style="margin:4px 0">${esc(r.role || "")} ${r.relation ? "· " + esc(r.relation) : ""}<br>for <a href="#job/${r.job_id}">${esc(r.title || "")} @ ${esc(r.job_company || r.company || "")}</a></p>
+      ${r.linkedin_note ? `<div class="letter" style="font-size:.85rem">${esc(r.linkedin_note)}</div>
+        <div class="row" style="margin-top:6px"><button class="small" data-copy="${r.id}">📋 Copy LinkedIn note</button>${r.linkedin ? `<a class="btn small" href="${esc(r.linkedin)}" target="_blank" rel="noopener">Open profile ↗</a>` : ""}</div>` : r.status === "new" ? `<p class="muted">The AI is writing the request…</p>` : ""}
+      ${r.email_id ? `<p style="margin:6px 0">✉️ ${esc(r.email)} · email <b>${esc(r.email_state || "")}</b> <a class="btn small" href="#email/${r.email_id}">${["draft", "failed"].includes(r.email_state) ? "Read &amp; approve" : "Open"}</a></p>` : ""}
+      <div class="row" style="margin-top:6px"><select class="small" data-st="${r.id}" style="flex:1">${opts(r)}</select>
+        <button class="small" data-redraft="${r.id}">↻ New draft</button>${r.do_not_contact ? "" : `<button class="small danger" data-block="${r.id}">⛔</button>`}</div>
+    </div>`).join("") || `<div class="card">No referral requests yet. Open a matched job → 🤝 Ask for a referral.</div>`}`;
+  $$("[data-copy]").forEach((b) => (b.onclick = () => copy(rows.find((r) => r.id === +b.dataset.copy).linkedin_note)));
+  $$("[data-st]").forEach((s) => (s.onchange = async () => { try { await put(`/contacts/${s.dataset.st}`, { status: s.value }); toast("Updated"); } catch (e) { toast(e.message, true); } }));
+  $$("[data-redraft]").forEach((b) => (b.onclick = async () => { await queued(`/contacts/${b.dataset.redraft}/draft`, {}); }));
+  $$("[data-block]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Never email this person again? Drafts to them are cancelled.")) return;
+    try { await post(`/contacts/${b.dataset.block}/block`); views.referrals(); } catch (e) { toast(e.message, true); }
+  }));
+};
+
+// ---------------- Job emails read from your inbox ----------------
+const MAIL_KIND = { job_alert: "🔔 Job alert", reply: "💬 Reply to you", interview: "🎤 Interview", rejection: "✖ Rejection", recruiter: "📨 Recruiter", update: "ℹ️ Update" };
+views.mails = async () => {
+  let r;
+  try { r = await api("/mail/inbox"); } catch (e) { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; return; }
+  const f = S.mailFilter || "important";
+  const show = r.mails.filter((m) => f === "all" || (f === "important" ? ["reply", "interview", "recruiter"].includes(m.kind) : m.kind === f));
+  view.innerHTML = `<a href="#more" class="muted" style="text-decoration:none">‹ More</a>
+    <h1>📬 Job emails</h1>
+    ${!r.configured ? `<div class="card alert">Set up your <a href="#mail">email account</a> first (same Gmail app password).</div>` :
+      !r.enabled ? `<div class="card alert">Turn on <b>Read job emails in my Gmail inbox</b> in <a href="#perms">Permissions</a>. It is read-only.</div>` : ""}
+    <div class="row"><button class="small primary" id="chk" ${r.configured && r.enabled ? "" : "disabled"}>↻ Check now</button>
+      <span class="muted">Last check: ${esc(r.last_check || "never")} · every ${esc(r.every_minutes || 0)} min</span></div>
+    <div class="chips" style="margin-top:10px">${[["important", "Needs you"], ["job_alert", "Job alerts"], ["rejection", "Rejections"], ["all", "All"]].map(([k, v]) => `<button class="chip ${f === k ? "on" : ""}" data-mf="${k}">${v}</button>`).join("")}</div>
+    ${show.map((m) => `<a class="card link" style="display:block" href="#mailmsg/${m.id}">
+      <div class="row between"><span>${MAIL_KIND[m.kind] || esc(m.kind)}</span><span class="muted">${esc(ago(m.ts))}</span></div>
+      <b>${esc(m.subject || "(no subject)")}</b><br><span class="muted">${esc(m.from_name || "")} &lt;${esc(m.from_addr)}&gt;</span>
+      ${m.kind === "job_alert" ? `<br><span class="muted">${m.jobs_found} new job(s) added to Jobs</span>` : ""}
+      ${m.title ? `<br><span class="muted">Job: ${esc(m.title)} @ ${esc(m.company || "")}</span>` : ""}
+      ${m.state === "new" ? ` <span class="pill pending">new</span>` : ""}</a>`).join("") || `<div class="card">Nothing here yet.</div>`}`;
+  $("#chk").onclick = () => queued("/mail/inbox/check", {}, "#live");
+  $$("[data-mf]").forEach((b) => (b.onclick = () => { S.mailFilter = b.dataset.mf; views.mails(); }));
+};
+
+views.mailmsg = async (mid) => {
+  let m;
+  try { m = await api(`/mail/inbox/${mid}`); } catch (e) { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; return; }
+  view.innerHTML = `<a href="#mails" class="muted" style="text-decoration:none">‹ Job emails</a>
+    <h1 style="font-size:1.15rem">${esc(m.subject || "(no subject)")}</h1>
+    <div class="card"><span>${MAIL_KIND[m.kind] || esc(m.kind)}</span> · <span class="muted">${esc(m.ts || "")}</span><br>
+      From: ${esc(m.from_name || "")} &lt;${esc(m.from_addr)}&gt;
+      ${m.job_id ? `<br>Job: <a href="#job/${m.job_id}">${esc(m.title || m.job_id)} @ ${esc(m.company || "")}</a>` : ""}</div>
+    <div class="letter" style="font-size:.88rem;max-height:60vh;overflow:auto">${esc(m.body || m.snippet || "")}</div>
+    ${(m.drafts || []).map((d) => `<p>✉️ Your reply: <a href="#email/${d.id}">${esc(d.subject)}</a> <span class="pill app">${esc(d.state)}</span></p>`).join("")}
+    <div class="row" style="margin-top:10px">
+      ${m.kind !== "job_alert" ? `<button class="primary" style="flex:2" id="rep">🤖 Draft a reply</button>` : `<a class="btn primary" style="flex:2" href="#jobs">See the jobs</a>`}
+      ${m.state !== "done" ? `<button style="flex:1" id="done">✔ Done</button>` : ""}</div>
+    <p class="muted">The AI writes the reply from your resume and your saved answers (notice period, salary…). You read and approve it before it is sent.</p>`;
+  if ($("#rep")) $("#rep").onclick = () => queued(`/mail/inbox/${mid}/reply`, {}, "#inbox");
+  if ($("#done")) $("#done").onclick = async () => { await post(`/mail/inbox/${mid}/done`); toast("Marked done"); location.hash = "#mails"; refreshStatus(); };
+};
+
 async function render() {
   const [route, ...rest] = (location.hash.slice(1) || "home").split("/");
   const arg = rest.join("/");
   $("#tabbar").classList.toggle("hidden", !S.token);
   if (!S.token) return views.login();
   const tab = { job: "jobs", tailor: "jobs", trace: "jobs", edit: "code", learn: "more", mini: "more", history: "more", settings: "more",
-    dbsetup: "more", skills: "more", calls: "more", perms: "more", mail: "more", task: "live", llm: "live", inbox: "home", email: "home" }[route] || route;
+    dbsetup: "more", skills: "more", calls: "more", perms: "more", mail: "more", task: "live", llm: "live", inbox: "home", email: "home", mails: "more", mailmsg: "more", referrals: "more" }[route] || route;
   $$(".tabbar a").forEach((a) => a.classList.toggle("on", a.dataset.tab === tab));
   document.body.classList.toggle("wide", route === "edit");
   if (route !== "jobs") S.select = null;

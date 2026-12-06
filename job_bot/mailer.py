@@ -28,7 +28,12 @@ import utils
 ROOT = Path(__file__).parent
 SETTINGS = ROOT / "data" / "mail.json"
 DEFAULTS = {"address": "", "display_name": "", "smtp_host": "smtp.gmail.com", "smtp_port": 587,
-            "security": "starttls", "app_password": "", "attach_cover_letter": False}
+            "security": "starttls", "app_password": "", "attach_cover_letter": False,
+            # reading job emails (inbox.py): same Gmail address and app password, over IMAP
+            "imap_host": "imap.gmail.com", "imap_port": 993, "inbox_every_minutes": 60, "inbox_days": 7,
+            # outreach (outreach.py): follow-ups, referral requests, replies
+            "followup_days": 5, "outreach_max_per_day": 10, "hunter_api_key": "", "college": ""}
+SECRETS = ("app_password", "hunter_api_key")
 LOCAL = ("127.0.0.1", "localhost", "::1")
 
 
@@ -42,8 +47,9 @@ def load():
 
 def public():
     s = load()
-    return {k: v for k, v in s.items() if k != "app_password"} | {
-        "has_password": bool(s.get("app_password")), "configured": configured(s)}
+    return {k: v for k, v in s.items() if k not in SECRETS} | {
+        "has_password": bool(s.get("app_password")), "has_hunter_key": bool(s.get("hunter_api_key")),
+        "configured": configured(s)}
 
 
 def configured(s=None):
@@ -56,10 +62,13 @@ def save(new):
     s = load()
     for k in DEFAULTS:
         if k in new and new[k] is not None:
-            if k == "app_password" and not str(new[k]).strip():
-                continue                      # empty = keep the stored password
+            if k in SECRETS and not str(new[k]).strip():
+                continue                      # empty = keep the stored password / key
             s[k] = new[k].strip() if isinstance(new[k], str) else new[k]
     s["smtp_port"] = int(s.get("smtp_port") or 587)
+    for k, lo, hi in (("imap_port", 1, 65535), ("inbox_every_minutes", 0, 1440), ("inbox_days", 1, 60),
+                      ("followup_days", 0, 30), ("outreach_max_per_day", 0, 50)):
+        s[k] = max(lo, min(hi, int(s.get(k) if s.get(k) not in (None, "") else DEFAULTS[k])))
     if s["security"] not in ("starttls", "ssl", "none"):
         raise ValueError("security must be starttls, ssl or none")
     if s["security"] == "none" and s["smtp_host"] not in LOCAL:
@@ -178,6 +187,11 @@ def h_draft(ctx):
 
 
 # ---------------- 2. your edits and your approval ----------------
+def kind_label(e):
+    return {"application": "Application email", "followup": "Follow-up email", "referral": "Referral request",
+            "reply": "Reply"}.get(e.get("kind") or "application", "Email")
+
+
 def edit(eid, to=None, subject=None, body=None, via=""):
     """Your changes to a draft. An email that was approved but not sent yet goes back to draft."""
     e = db.email_get(eid)
@@ -233,6 +247,8 @@ def approve(eid, via=""):
         raise ValueError(f"This email is '{e['state']}'")
     if not configured():
         raise ValueError("Set up your email account first: Settings -> Email.")
+    if db.blocked_address(e["to_addr"]):
+        raise ValueError(f"{e['to_addr']} asked not to be emailed (or you blocked it). This email can't be sent.")
     gone = [a["name"] for a in e.get("attachments") or [] if not Path(a["path"]).exists()]
     if gone:
         raise ValueError(f"Attachment missing ({', '.join(gone)}): tap 'New draft' to recreate it.")
@@ -277,6 +293,9 @@ def build_message(e, s):
     msg["Subject"] = e["subject"]
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=s["address"].split("@")[-1])
+    if e.get("in_reply_to"):                 # a follow-up or a reply stays in the same conversation
+        msg["In-Reply-To"] = e["in_reply_to"]
+        msg["References"] = e["in_reply_to"]
     msg.set_content(e["body"])
     for a in e.get("attachments") or []:
         data = Path(a["path"]).read_bytes()
@@ -322,6 +341,16 @@ def h_send(ctx):
         db.app_update(e["app_id"], state="email_review", error=msg)
         trace("waiting", msg)
         raise jq.NeedsPermission(msg)
+    if not e.get("app_id"):
+        cap = int(s.get("outreach_max_per_day") or 0)
+        if db.outreach_sent_today() >= cap:
+            msg = (f"Not sent: the daily limit of {cap} follow-up / referral / reply emails is reached. "
+                   "Approve it again tomorrow (or raise the limit in Email account).")
+            db.email_update(eid, state="failed", error=msg)
+            raise jq.NeedsPermission(msg)
+    if db.blocked_address(e["to_addr"]):
+        db.email_update(eid, state="cancelled", error="This address asked not to be emailed.")
+        raise jq.NeedsPermission(f"{e['to_addr']} asked not to be emailed: not sent.")
     ctx.check()
     db.email_update(eid, state="sending")
     msg = build_message(e, s)
@@ -336,11 +365,17 @@ def h_send(ctx):
         trace("failed", f"Not sent: {type(ex).__name__}: {ex}")
         raise
     db.email_update(eid, state="sent", sent_at=db.now(), message_id=msg["Message-ID"])
+    kind = e.get("kind") or "application"
     if e.get("app_id"):
         db.app_update(e["app_id"], state="submitted", finished=db.now())
-    if e.get("job_id"):
+    if e.get("job_id") and kind == "application":
         db.update_job(e["job_id"], status="applied", note=f"Applied by email to {e['to_addr']} (JobBot)")
-        db.add_event(e["job_id"], "email:sent", f"to {e['to_addr']}")
+    if e.get("job_id"):
+        db.add_event(e["job_id"], f"email:{kind}-sent", f"to {e['to_addr']}")
+    if e.get("contact_id"):
+        db.contact_update(e["contact_id"], status="sent", email_id=eid)
+    if e.get("inbox_id"):
+        db.x("UPDATE inbox_mails SET state='done' WHERE id=%s", (e["inbox_id"],))
     trace("sent", f"Sent to {e['to_addr']} from {s['address']}. A copy is in your mailbox's Sent folder.",
           message_id=msg["Message-ID"])
     return {"sent": True, "message_id": msg["Message-ID"]}

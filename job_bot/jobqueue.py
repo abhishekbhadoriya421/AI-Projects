@@ -43,6 +43,9 @@ KINDS = {
     "apply":       ("browser", "Fill an application form", False),
     "draft_email": ("ai", "Write an application email (draft)", True),
     "send_email":  ("mail", "Send an email you approved", False),
+    "inbox":       ("net", "Read job emails in your inbox", True),
+    "find_contacts": ("net", "Find HR email addresses for a job", True),
+    "draft_outreach": ("ai", "Write a referral / follow-up / reply (draft)", True),
 }
 DEFAULT_THREADS = {"net": 4, "ai": 1, "browser": 2, "mail": 1}
 

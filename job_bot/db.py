@@ -114,6 +114,25 @@ SCHEMA = [
         message_id VARCHAR(300) NULL, error TEXT NULL, created DATETIME, updated DATETIME,
         sent_at DATETIME NULL, INDEX (state), INDEX (job_id)
     ) CHARACTER SET utf8mb4""",
+    # people JobBot may email: HR addresses found for a job, and people you ask for a referral
+    """CREATE TABLE IF NOT EXISTS contacts (
+        id INT AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(12) NOT NULL,
+        job_id CHAR(10) NULL, company VARCHAR(200), domain VARCHAR(200),
+        name VARCHAR(200), role VARCHAR(200), email VARCHAR(320), linkedin VARCHAR(500),
+        relation VARCHAR(200), source VARCHAR(500), confidence VARCHAR(12),
+        status VARCHAR(16) NOT NULL DEFAULT 'new', note TEXT, linkedin_note TEXT,
+        email_id INT NULL, do_not_contact TINYINT NOT NULL DEFAULT 0,
+        created DATETIME, updated DATETIME, INDEX (job_id), INDEX (kind), INDEX (email)
+    ) CHARACTER SET utf8mb4""",
+    # job emails read from your inbox (job alerts, recruiter mails, replies, rejections, interviews)
+    """CREATE TABLE IF NOT EXISTS inbox_mails (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY, msg_hash CHAR(40) NOT NULL UNIQUE,
+        message_id VARCHAR(400), ts DATETIME NULL, fetched DATETIME,
+        from_addr VARCHAR(320), from_name VARCHAR(200), subject VARCHAR(500),
+        kind VARCHAR(16) NOT NULL, state VARCHAR(12) NOT NULL DEFAULT 'new',
+        snippet TEXT, body MEDIUMTEXT, job_id CHAR(10) NULL, email_id INT NULL,
+        jobs_found INT NOT NULL DEFAULT 0, INDEX (kind), INDEX (ts), INDEX (state)
+    ) CHARACTER SET utf8mb4""",
 ]
 
 # columns added after the first version (MySQL has no ADD COLUMN IF NOT EXISTS)
@@ -125,6 +144,10 @@ MIGRATIONS = [
     ("applications", "approval_id", "BIGINT NULL"),
     ("applications", "email_id", "INT NULL"),
     ("applications", "trace", "JSON NULL"),
+    ("emails", "kind", "VARCHAR(12) NOT NULL DEFAULT 'application'"),
+    ("emails", "in_reply_to", "VARCHAR(400) NULL"),
+    ("emails", "contact_id", "INT NULL"),
+    ("emails", "inbox_id", "BIGINT NULL"),
 ]
 
 
@@ -666,11 +689,13 @@ def approvals(limit=100, action=None):
 
 
 # ---------------- emails ----------------
-def email_create(job_id, app_id, to_addr, subject, body, attachments):
+def email_create(job_id, app_id, to_addr, subject, body, attachments, kind="application", in_reply_to=None,
+                 contact_id=None, inbox_id=None):
     t = now()
-    return x("INSERT INTO emails (job_id, app_id, to_addr, subject, body, attachments, state, created, updated) "
-             "VALUES (%s,%s,%s,%s,%s,%s,'draft',%s,%s)",
-             (job_id, app_id, to_addr, subject, body, _j(attachments or []), t, t))
+    return x("INSERT INTO emails (job_id, app_id, to_addr, subject, body, attachments, state, created, updated, "
+             "kind, in_reply_to, contact_id, inbox_id) VALUES (%s,%s,%s,%s,%s,%s,'draft',%s,%s,%s,%s,%s,%s)",
+             (job_id, app_id, to_addr, subject, body, _j(attachments or []), t, t, kind, in_reply_to,
+              contact_id, inbox_id))
 
 
 def email_get(eid):
@@ -690,10 +715,90 @@ def emails(states=None, limit=100):
     return q(sql + " ORDER BY e.id DESC LIMIT %s", (limit,))
 
 
+def outreach_sent_today():
+    """Emails sent today that are not applications (follow-ups, referral requests, replies)."""
+    return q1("SELECT COUNT(*) n FROM emails WHERE state='sent' AND app_id IS NULL AND sent_at >= %s",
+              (now().replace(hour=0, minute=0, second=0),))["n"]
+
+
+# ---------------- contacts (HR addresses, referral people) ----------------
+CONTACT_FIELDS = ("kind", "job_id", "company", "domain", "name", "role", "email", "linkedin", "relation",
+                  "source", "confidence", "status", "note", "linkedin_note", "email_id", "do_not_contact")
+
+
+def contact_add(**f):
+    f = {k: v for k, v in f.items() if k in CONTACT_FIELDS}
+    t = now()
+    f |= {"created": t, "updated": t}
+    return x(f"INSERT INTO contacts ({', '.join(f)}) VALUES ({', '.join(['%s'] * len(f))})", tuple(f.values()))
+
+
+def contact_get(cid):
+    return q1("SELECT c.*, j.title, j.company AS job_company, j.url AS job_url FROM contacts c "
+              "LEFT JOIN jobs j ON j.id=c.job_id WHERE c.id=%s", (cid,))
+
+
+def contact_update(cid, **f):
+    f = {k: v for k, v in f.items() if k in CONTACT_FIELDS} | {"updated": now()}
+    x(f"UPDATE contacts SET {', '.join(f'{k}=%s' for k in f)} WHERE id=%s", (*f.values(), cid))
+
+
+def contacts(kind=None, job_id=None, limit=300):
+    sql, args = ("SELECT c.*, j.title, j.company AS job_company, j.url AS job_url FROM contacts c "
+                 "LEFT JOIN jobs j ON j.id=c.job_id WHERE 1=1"), []
+    if kind:
+        sql += " AND c.kind=%s"
+        args.append(kind)
+    if job_id:
+        sql += " AND c.job_id=%s"
+        args.append(job_id)
+    return q(sql + " ORDER BY c.id DESC LIMIT %s", (*args, limit))
+
+
+def blocked_address(addr):
+    """True if this address asked not to be emailed (or you blocked it)."""
+    return bool(q1("SELECT id FROM contacts WHERE email=%s AND do_not_contact=1 LIMIT 1",
+                   ((addr or "").strip().lower(),)))
+
+
+# ---------------- job emails read from your inbox ----------------
+def inbox_known(hashes):
+    if not hashes:
+        return set()
+    rows = q(f"SELECT msg_hash FROM inbox_mails WHERE msg_hash IN ({', '.join(['%s'] * len(hashes))})",
+             tuple(hashes))
+    return {r["msg_hash"] for r in rows}
+
+
+def inbox_add(**f):
+    f |= {"fetched": now()}
+    return x(f"INSERT IGNORE INTO inbox_mails ({', '.join(f)}) VALUES ({', '.join(['%s'] * len(f))})",
+             tuple(f.values()))
+
+
+def inbox_list(kinds=None, states=None, limit=200):
+    sql, args = ("SELECT m.id, m.ts, m.from_addr, m.from_name, m.subject, m.kind, m.state, m.snippet, m.job_id, "
+                 "m.email_id, m.jobs_found, j.title, j.company FROM inbox_mails m LEFT JOIN jobs j ON "
+                 "j.id=m.job_id WHERE 1=1"), []
+    if kinds:
+        sql += f" AND m.kind IN ({', '.join(['%s'] * len(kinds))})"
+        args += list(kinds)
+    if states:
+        sql += f" AND m.state IN ({', '.join(['%s'] * len(states))})"
+        args += list(states)
+    return q(sql + " ORDER BY m.ts DESC, m.id DESC LIMIT %s", (*args, limit))
+
+
+def inbox_get(mid):
+    return q1("SELECT m.*, j.title, j.company FROM inbox_mails m LEFT JOIN jobs j ON j.id=m.job_id WHERE m.id=%s",
+              (mid,))
+
+
 # ---------------- moving everything to another MySQL ----------------
 CARRY_FILE = ROOT / "data" / "carry_over.json"
 CARRY_TABLES = ["jobs", "job_events", "runs", "logs", "applications", "feedback", "lessons",
-                "skill_reports", "train_runs", "tasks", "llm_calls", "approvals", "emails"]
+                "skill_reports", "train_runs", "tasks", "llm_calls", "approvals", "emails",
+                "contacts", "inbox_mails"]
 
 
 def export_all(path=CARRY_FILE):
