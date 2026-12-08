@@ -12,6 +12,11 @@ import requests
 
 THINK_RE = re.compile(r"^.*?</think>\s*", re.S)  # reasoning some models print before answering
 KEEP = 60000                                     # characters of prompt/answer kept per call
+# Longest answer a background call may write. Real answers are short (llm_calls, Dec 2026: analyse job <= 773
+# tokens, tailor resume <= 1,030), but the small model sometimes repeats one sentence until Ollama's own limit
+# (61,440 tokens = ~38 min of GPU): 17 of 61 job analyses did, 16 GPU-hours, and StockBot's chat timed out
+# waiting behind them. A cut-off JSON answer fails to parse and ask_json() retries. Override with options.
+MAX_OUTPUT_TOKENS = 3072
 
 
 class OllamaError(RuntimeError):
@@ -111,6 +116,7 @@ class OllamaClient:
             "options": {
                 "num_ctx": self.num_ctx,
                 "temperature": self.temperature if temperature is None else temperature,
+                "num_predict": MAX_OUTPUT_TOKENS,
                 **self.options,
             },
         }
@@ -197,7 +203,8 @@ class OllamaClient:
         for attempt in range(retries + 1):
             last = self.chat([{"role": "system", "content": system},
                               {"role": "user", "content": user}],
-                             fmt=schema or "json", temperature=0,
+                             # at temperature 0 a retry repeats the same loop word for word: vary it a little
+                             fmt=schema or "json", temperature=0 if not attempt else 0.4,
                              purpose=purpose if not attempt else f"{purpose or 'JSON'} (retry {attempt})")
             start, end = last.find("{"), last.rfind("}")  # ignore ```json fences / stray text
             try:

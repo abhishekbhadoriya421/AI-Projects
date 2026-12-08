@@ -4,7 +4,8 @@ skill reports and training runs.
 
 One-time setup (creates database `jobbot` and a MySQL user `jobbot` that can only use it):
     python setup_db.py          (or from the app: it asks for your MySQL root password once)
-The root password is used once and never saved. data/db.json keeps the jobbot user's login.
+The root password is used once and never saved. data/db.json keeps the jobbot user's login, with the
+password encrypted with your Windows account (security.py).
 """
 import json
 import secrets
@@ -14,6 +15,8 @@ from pathlib import Path
 
 import pymysql
 from pymysql.cursors import DictCursor
+
+import security
 
 ROOT = Path(__file__).parent
 DB_FILE = ROOT / "data" / "db.json"
@@ -160,11 +163,27 @@ def configured():
     return DB_FILE.exists()
 
 
+def _save_settings(s):
+    security.write_atomic(DB_FILE, json.dumps(s | {"password": security.protect(s.get("password") or "")},
+                                              indent=2))
+
+
 def _settings():
     if not DB_FILE.exists():
         raise NotConfigured("Database not set up yet. Open the app (it asks once for your MySQL "
                             "root password) or run: python setup_db.py")
-    return json.loads(DB_FILE.read_text(encoding="utf-8"))
+    s = json.loads(DB_FILE.read_text(encoding="utf-8"))
+    stored = s.get("password") or ""
+    try:
+        s["password"] = security.unprotect(stored)
+    except security.SecretError as e:
+        raise NotConfigured(f"{e} Set up the database again in the app (More -> Database).") from e
+    if stored and not security.is_protected(stored) and security.DPAPI:
+        try:                                      # saved by an older JobBot: encrypt it now
+            _save_settings(s)
+        except OSError:
+            pass
+    return s
 
 
 def connect(**s):
@@ -260,8 +279,7 @@ def setup(admin_user, admin_password, host="127.0.0.1", port=3306, database="job
     s = {"host": "localhost" if host in ("127.0.0.1", "localhost") else host, "port": port,
          "user": "jobbot", "password": pw, "database": database}
     connect(**s).close()                      # prove the new login works before saving it
-    DB_FILE.parent.mkdir(exist_ok=True)
-    DB_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    _save_settings(s)
     _switch["gen"] += 1                       # every thread of this process reconnects to the new database
     init()
     carried, kept = {}, False
@@ -674,7 +692,7 @@ def llm_stats(hours=24):
 def approval_add(action, decision, ref=None, info=None, content_hash=None, via=None):
     return x("INSERT INTO approvals (ts, action, ref, decision, info, content_hash, via) "
              "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-             (now(), action, (str(ref) if ref is not None else None), decision, _j(info), content_hash,
+             (now(), action[:30], (str(ref)[:200] if ref is not None else None), decision, _j(info), content_hash,
               (via or "")[:80]))
 
 

@@ -1,11 +1,11 @@
 """Code tab: edit this project and run commands on the laptop from your phone.
 
-Security: needs the access token like every other API call, AND the request must come from
-the laptop itself or through Tailscale (100.x addresses / `tailscale serve`). Over plain
-Wi-Fi these endpoints refuse, so someone on the same network can't run commands even if
-they somehow got the token. Turn it off with `ide: enabled: false` in config.yaml.
+Security: needs the access key like every other API call, AND the request must come from the laptop
+itself or from your Tailscale devices (100.x, or `tailscale serve`). Plain Wi-Fi, Tailscale Funnel and
+any other tunnel or proxy (they all look like 127.0.0.1) are refused: see security.client_info. The secret
+files (access key, mail and database logins) can't be opened here, and every command and saved file is
+recorded in your decision log (More -> Permissions). Turn it off in More -> Security.
 """
-import ipaddress
 import os
 import shutil
 import subprocess
@@ -18,10 +18,11 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+import security
+
 ROOT = Path(__file__).parent.resolve()
 HIDE = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
-TRUSTED = [ipaddress.ip_network(n) for n in
-           ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+PROTECTED = {"data/token.txt", "data/mail.json", "data/db.json"}
 MAX_FILE = 2_000_000
 GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
 
@@ -30,14 +31,21 @@ def guard(request: Request):
     import main
     if not main.load_cfg().get("ide", {}).get("enabled", False):
         raise HTTPException(403, "The Code tab is turned off (ide.enabled in config.yaml).")
-    ip = request.client.host if request.client else ""
+    info = getattr(request.state, "jb_client", None) or security.client_info(
+        request.headers, request.client.host if request.client else "")
+    if info["net"] not in ("local", "tailnet"):
+        raise HTTPException(403, "For safety the Code tab only works on the laptop or through Tailscale "
+                                 "(https://…ts.net address), never over Wi-Fi, a tunnel or the internet.")
+    request.state.ide_who = f"{info['ip']} {info.get('user') or ''}".strip()[:80]
+
+
+def audit(request, action, ref, **info):
+    """Every command and file change from the Code tab goes into the decision log."""
     try:
-        ok = any(ipaddress.ip_address(ip) in n for n in TRUSTED)
-    except ValueError:
-        ok = False
-    if not ok:
-        raise HTTPException(403, "For safety the Code tab only works through Tailscale "
-                                 "(https://…ts.net address), not over plain Wi-Fi.")
+        import db
+        db.approval_add(action, "granted", ref=ref, via=getattr(request.state, "ide_who", ""), info=info)
+    except Exception:  # noqa: BLE001 - no database yet: the Code tab still works
+        pass
 
 
 router = APIRouter(prefix="/api/ide", dependencies=[Depends(guard)])
@@ -47,6 +55,9 @@ def resolve(rel):
     p = (ROOT / (rel or "").lstrip("/\\")).resolve()
     if p != ROOT and ROOT not in p.parents:
         raise HTTPException(400, "Path is outside the project")
+    if relpath(p).lower() in PROTECTED:
+        raise HTTPException(403, "This file holds a secret (encrypted login or access key): it can't be "
+                                 "opened from the app.")
     return p
 
 
@@ -82,7 +93,7 @@ def tree(path: str = ""):
         raise HTTPException(400, "Not a folder")
     items = []
     for c in d.iterdir():
-        if c.name in HIDE:
+        if c.name in HIDE or relpath(c).lower() in PROTECTED:
             continue
         st = c.stat()
         items.append({"name": c.name, "path": relpath(c), "dir": c.is_dir(),
@@ -106,8 +117,9 @@ def read_file(path: str):
 
 
 @router.put("/file")
-def write_file(body: FileIn):
+def write_file(body: FileIn, request: Request):
     p = resolve(body.path)
+    audit(request, "ide_save", relpath(p), bytes=len(body.text))
     if p.is_dir():
         raise HTTPException(400, "That is a folder")
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -141,8 +153,9 @@ def rename(body: RenameIn):
 
 
 @router.delete("/file")
-def delete(path: str):
+def delete(path: str, request: Request):
     p = resolve(path)
+    audit(request, "ide_delete", relpath(p))
     if p == ROOT or not p.exists():
         raise HTTPException(400, "Can't delete that")
     shutil.rmtree(p) if p.is_dir() else p.unlink()
@@ -163,9 +176,10 @@ def _argv(cmd, shell):
 
 
 @router.post("/exec")
-def exec_cmd(body: ExecIn):
+def exec_cmd(body: ExecIn, request: Request):
     if not body.cmd.strip():
         raise HTTPException(400, "Empty command")
+    audit(request, "ide_command", body.shell, cmd=body.cmd[:500])
     running = [j for j in JOBS.values() if j["proc"].poll() is None]
     if len(running) >= 3:
         raise HTTPException(409, "3 commands are already running. Stop one first.")

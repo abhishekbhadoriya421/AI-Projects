@@ -4,3 +4,6 @@ __pycache__/
 data/
 output/
 applications.csv
+# your resume and other personal files (contact details): never commit or push
+my_resume.*
+*.resume.md

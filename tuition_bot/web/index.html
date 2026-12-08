@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#4f46e5">
+<meta name="color-scheme" content="light dark">
+<title>AI Tuition</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="/icons/icon-192.png" alt="" class="logo"><span>AI Tuition</span></div>
+  <button class="topic-chip" id="topicChip" type="button" hidden></button>
+  <span class="brain" id="brainDot" title="Tutor status"></span>
+</header>
+
+<main id="views">
+  <!-- Learn: tutor chat -->
+  <section class="view" id="learn" data-title="Learn">
+    <div class="msgs" id="msgs"></div>
+    <div class="chips" id="chips">
+      <button type="button" data-cmd="Start today's lesson" class="chip primary">▶ Today's lesson</button>
+      <button type="button" data-cmd="Next" class="chip">Next</button>
+      <button type="button" data-cmd="Simpler please" class="chip">Simpler please</button>
+      <button type="button" data-cmd="Give me an exercise" class="chip">Exercise</button>
+      <button type="button" data-action="videos" class="chip">🎬 Videos</button>
+      <button type="button" data-action="quiz" class="chip quiz">📝 Quiz</button>
+      <button type="button" data-cmd="Explain my quiz mistakes" class="chip">Explain mistakes</button>
+      <button type="button" data-cmd="Summary" class="chip">Summary</button>
+      <button type="button" data-action="newchat" class="chip ghost">New chat</button>
+    </div>
+    <form class="composer" id="composer" autocomplete="off">
+      <textarea id="input" rows="1" placeholder="Ask a doubt, paste code or an error…" enterkeyhint="send"></textarea>
+      <button type="submit" id="sendBtn" aria-label="Send">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>
+      </button>
+    </form>
+  </section>
+
+  <section class="view" id="progress" data-title="Progress" hidden></section>
+  <section class="view" id="plan" data-title="Plan" hidden></section>
+  <section class="view" id="resume" data-title="Resume" hidden></section>
+  <section class="view" id="more" data-title="More" hidden></section>
+</main>
+
+<nav class="tabs" id="tabs">
+  <button type="button" data-view="learn" class="on">
+    <svg viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Learn</span></button>
+  <button type="button" data-view="progress">
+    <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Progress</span></button>
+  <button type="button" data-view="plan">
+    <svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM9 9h6M9 13h6M9 17h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Plan</span></button>
+  <button type="button" data-view="resume">
+    <svg viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Resume</span></button>
+  <button type="button" data-view="more">
+    <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor"/></svg><span>More</span></button>
+</nav>
+
+<!-- full-screen layers -->
+<div class="layer" id="loginLayer" hidden>
+  <div class="sheet center">
+    <img src="/icons/icon-192.png" alt="" class="big-logo">
+    <h2>AI Tuition</h2>
+    <p class="muted">Open the login link from your laptop (show_login.bat), or paste your access key.</p>
+    <form id="loginForm" class="stack">
+      <input id="loginKey" type="password" placeholder="Access key" autocomplete="current-password">
+      <button class="btn primary" type="submit">Open</button>
+    </form>
+    <p class="err" id="loginErr"></p>
+  </div>
+</div>
+
+<div class="layer" id="setupLayer" hidden>
+  <div class="sheet">
+    <h2>One-time setup: your MySQL database</h2>
+    <p>Your lessons, daily logs and quiz scores are stored in MySQL on your laptop. Enter your MySQL <b>root</b>
+      password once: the app creates a database <code>tuition</code> and its own user <code>tutor</code>
+      (which can only touch that database), then forgets the root password.</p>
+    <form id="setupForm" class="stack">
+      <label>MySQL admin user <input id="setupUser" value="root" autocomplete="username"></label>
+      <label>Password <input id="setupPass" type="password" autocomplete="current-password" required></label>
+      <details><summary>Advanced</summary>
+        <label>Host <input id="setupHost" value="127.0.0.1"></label>
+        <label>Port <input id="setupPort" value="3306" inputmode="numeric"></label>
+      </details>
+      <button class="btn primary" type="submit" id="setupBtn">Create my database</button>
+    </form>
+    <p class="err" id="setupErr"></p>
+    <p class="muted small">Prefer the laptop? Double-click <code>setup_db.bat</code> in the tuition_bot folder instead.</p>
+  </div>
+</div>
+
+<div class="layer" id="quizLayer" hidden>
+  <div class="sheet quiz" id="quizBox"></div>
+</div>
+
+<div class="layer" id="videoLayer" hidden>
+  <div class="sheet videos" id="videoBox"></div>
+</div>
+
+<div class="layer" id="actionLayer" hidden>
+  <div class="sheet bottom" id="actionBox"></div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

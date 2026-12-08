@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -42,6 +42,7 @@ import mailer
 import main as bot
 import outreach
 import pipeline
+import security
 import services
 import trainer
 import utils
@@ -78,29 +79,60 @@ def save_state(**kw):
     STATE_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
 
 
+def save_token(tok):
+    security.write_atomic(TOKEN_FILE, security.protect(tok))
+
+
 def get_token():
-    if not TOKEN_FILE.exists():
-        TOKEN_FILE.write_text(secrets.token_urlsafe(18), encoding="utf-8")
-    return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    """The app's access key. Stored encrypted with your Windows account (data/token.txt = "dpapi:...")."""
+    raw = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.exists() else ""
+    try:
+        tok = security.unprotect(raw)
+    except security.SecretError:
+        print("The saved access key was encrypted by another Windows user or PC: making a new one "
+              "(log in again on your devices: run show_login.bat).")
+        tok = ""
+    if len(tok) < 16:
+        tok = secrets.token_urlsafe(24)
+    if not security.is_protected(raw) or not raw:
+        save_token(tok)                    # new, or plain text from an older JobBot: encrypt it
+    return tok
 
 
 TOKEN = get_token()
+LOCKOUT, DEVICES = security.Lockout(), security.Devices()
+
+
+def requester(request: Request):
+    """Where this request really comes from (see security.client_info)."""
+    info = getattr(request.state, "jb_client", None)
+    return info or security.client_info(request.headers, request.client.host if request.client else "")
 
 
 def auth(request: Request):
+    """Every /api call needs the access key in the Authorization header (never in the URL, where it
+    would end up in browser history and logs). Too many wrong keys from one device: locked out 15 min."""
+    info = requester(request)
+    key = info["ip"] or "?"
+    if LOCKOUT.is_blocked(key):
+        raise HTTPException(429, "Too many wrong access keys from this device. Try again in 15 minutes.")
     tok = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-    tok = tok or request.query_params.get("token", "")
-    if not tok or not secrets.compare_digest(tok, TOKEN):
-        raise HTTPException(401, "Missing or wrong access token")
+    if not tok or not secrets.compare_digest(tok.encode("utf-8", "replace"), TOKEN.encode()):
+        LOCKOUT.failed(key)
+        raise HTTPException(401, "Missing or wrong access key")
+    LOCKOUT.succeeded(key)
+    DEVICES.touch(via(request), info["net"])
 
 
 def via(request: Request):
-    """Where a decision came from, stored with every permission (device + address)."""
+    """Where a decision came from, stored with every permission (device + real address + Tailscale user)."""
     ua = request.headers.get("user-agent", "")
     dev = next((n for k, n in (("Android", "Android phone"), ("iPhone", "iPhone"), ("iPad", "iPad"),
-                               ("Windows", "Windows PC"), ("Macintosh", "Mac"), ("Linux", "Linux"))
+                               ("Windows", "Windows PC"), ("Macintosh", "Mac"), ("Linux", "Linux"),
+                               ("Python-urllib", "Termux"))
                 if k in ua), "app")
-    return f"{dev} {request.client.host if request.client else ''}".strip()[:80]
+    info = requester(request)
+    return f"{dev} {info['ip']}{' ' + info['user'] if info.get('user') else ''}".strip()[:80]
 
 
 # ---------------- exclusive server jobs (training, building a model, learning) ----------------
@@ -242,13 +274,56 @@ def where(row):
 def write_settings(section, values):
     current = json.loads(bot.SETTINGS.read_text(encoding="utf-8")) if bot.SETTINGS.exists() else {}
     current.setdefault(section, {}).update(values)
-    bot.SETTINGS.parent.mkdir(exist_ok=True)
-    bot.SETTINGS.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
+    security.write_atomic(bot.SETTINGS, json.dumps(current, indent=2, ensure_ascii=False))
 
 
 # ---------------- API ----------------
-app = FastAPI(title="JobBot", docs_url=None, redoc_url=None)
+app = FastAPI(title="JobBot", docs_url=None, redoc_url=None, openapi_url=None)
 api = APIRouter(prefix="/api", dependencies=[Depends(auth)])
+
+
+class Guard:
+    """Runs before every request: refuses networks you didn't allow (plain Wi-Fi, the internet), adds
+    security headers (a strict Content-Security-Policy for the app, so a malicious job posting can't run
+    code in it) and stops browsers from caching your data."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        info = security.client_info(headers, (scope.get("client") or ("", 0))[0])
+        scope.setdefault("state", {})["jb_client"] = info
+        is_api = scope.get("path", "").startswith("/api/")
+        if not security.allowed(info["net"], cfg().get("server") or {}):
+            msg = security.refusal(info["net"])
+            if is_api:
+                body, ctype = json.dumps({"detail": msg, "code": "network"}).encode(), b"application/json"
+            else:
+                body = (f"<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                        f"<title>JobBot</title><body style='font:16px system-ui;padding:24px;max-width:560px'>"
+                        f"<h2>🔒 Not allowed from this network</h2><p>{msg}</p>").encode()
+                ctype = b"text/html; charset=utf-8"
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", ctype), (b"content-length", str(len(body)).encode())]
+                        + security.HEADERS})
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        async def send_with_headers(msg):
+            if msg["type"] == "http.response.start":
+                extra = list(security.HEADERS)
+                extra.append((b"cache-control", b"no-store") if is_api else
+                             (b"content-security-policy", security.CSP.encode()))
+                msg = msg | {"headers": list(msg.get("headers") or []) + extra}
+            await send(msg)
+
+        await self.inner(scope, receive, send_with_headers)
+
+
+app.add_middleware(Guard)
 
 
 @app.exception_handler(db.NotConfigured)
@@ -379,6 +454,27 @@ def active_run_row():
     return db.q1("SELECT id, label, started FROM runs WHERE kind='run' AND state='running' ORDER BY id DESC LIMIT 1")
 
 
+def setup_checklist(c):
+    """What still needs doing so JobBot can find and apply to jobs for you (Home shows the missing ones)."""
+    ap = c.get("applicant") or {}
+    try:
+        resume_ok = len(utils.load_resume(str(resume_path())).strip()) > 300
+    except Exception:  # noqa: BLE001
+        resume_ok = False
+    return [
+        {"key": "resume", "done": resume_ok, "text": "Add your resume", "href": "#settings/resume"},
+        {"key": "profile", "done": bool(ap.get("notice_period") and ap.get("expected_ctc")),
+         "text": "Fill your apply profile (notice period, expected salary)", "href": "#settings/profile"},
+        {"key": "mail", "done": mailer.configured(), "text": "Connect your Gmail (to email HR and referrals)",
+         "href": "#mail"},
+        {"key": "search", "done": bool(pipeline.perm(c, "auto_search") and
+                                       float((c.get("schedule") or {}).get("auto_run_every_hours") or 0) > 0),
+         "text": "Turn on automatic job search", "href": "#perms"},
+        {"key": "auto_apply", "done": pipeline.perm(c, "auto_apply", False),
+         "text": "Let JobBot prepare applications for your best matches", "href": "#perms"},
+    ]
+
+
 @api.get("/status")
 def status():
     c = cfg()
@@ -389,6 +485,8 @@ def status():
     out = {"ollama_ok": ok, "model": c["ollama"]["model"], "models": models,
            "model_installed": c["ollama"]["model"] in models, "task": runner.public(),
            "auto_run_every_hours": c.get("schedule", {}).get("auto_run_every_hours", 0),
+           "auto_run_at": c.get("schedule", {}).get("auto_run_at") or "",
+           "ai_hours": c.get("schedule", {}).get("ai_hours") or "", "ai_allowed_now": ai_allowed(c),
            "auto_search": pipeline.perm(c, "auto_search"),
            "last_auto_run": load_state().get("last_auto_run"), "server_time": now(),
            "db": {"configured": db.configured()}, "ide": bool(c.get("ide", {}).get("enabled")),
@@ -411,6 +509,8 @@ def status():
                 "active_run": run,
                 "unseen_runs": db.unseen_runs(),
                 "skills_headline": ((rep or {}).get("plan") or {}).get("headline"),
+                "setup": setup_checklist(c),
+                "auto_apply": pipeline.perm(c, "auto_apply", False),
                 "db": {"configured": True, "ok": True}}
     except Exception as e:  # noqa: BLE001
         out["db"] = {"configured": True, "ok": False, "error": str(e)[:200]}
@@ -1003,6 +1103,52 @@ def email_cancel(eid: int, request: Request):
     return _value_error(mailer.cancel, eid, via(request))
 
 
+# ---------------- one tap: email HR for all current matches ----------------
+class BulkEmailIn(BaseModel):
+    ids: list[str] = []
+    consent: bool = False
+    auto_send: bool = False
+    cover_letter: bool = True
+    ask_referral: bool = True
+    include_guesses: bool = False
+
+
+class ApproveAllIn(BaseModel):
+    ids: list[int] = []
+
+
+@api.get("/bulk-email/plan")
+def bulk_email_plan(ids: str = "", include_guesses: bool = False):
+    import bulkmail
+    c = cfg()
+    items = bulkmail.candidates(c, [i for i in ids.split(",") if i] or None, include_guesses)
+    return {"items": items, "ready": sum(i["state"] == "ready" for i in items),
+            "lookup": sum(i["state"] == "lookup" for i in items), "skip": sum(i["state"] == "skip" for i in items),
+            "slots_left": bulkmail.slots_left(c), "max_per_day": int(c.get("apply", {}).get("max_per_day", 15)),
+            "mail_configured": mailer.configured(), "max_batch": bulkmail.MAX_PER_BATCH}
+
+
+@api.post("/bulk-email/start")
+def bulk_email_start(body: BulkEmailIn, request: Request):
+    import bulkmail
+    if not body.consent:
+        raise HTTPException(400, "Tick the permission box first.")
+    out = _value_error(bulkmail.start, cfg(), body.ids or None, body.model_dump(), via(request))
+    jq.emit("approval", f"You started a bulk email to HR: {out['message']}")
+    return out
+
+
+@api.post("/emails/approve-all")
+def emails_approve_all(body: ApproveAllIn, request: Request):
+    import bulkmail
+    if not mailer.configured():
+        raise HTTPException(400, "Set up your email account first.")
+    out = bulkmail.approve_all(via(request), body.ids or None)
+    out["message"] = (f"Approved {out['approved']} email(s): they are sent one by one, 20-45 s apart (see Live)"
+                      + (f"; {len(out['errors'])} could not be approved" if out["errors"] else ""))
+    return out
+
+
 @api.get("/mail/settings")
 def mail_settings():
     return mailer.public()
@@ -1119,8 +1265,15 @@ def job_contacts(jid: str):
     row = find_row(jid)
     best = {"high": 0, "medium": 1, "low": 2, "guess": 3}    # addresses found on the site above guesses
     hr = sorted(db.contacts("hr", jid), key=lambda c: (best.get(c.get("confidence"), 9), c["id"]))
+    c = cfg()
+    try:
+        resume = utils.load_resume(str(resume_path()))
+        prof = apply_bot.applicant(c, resume)
+    except Exception:  # noqa: BLE001
+        resume, prof = "", {}
     return {"hr": hr, "referrals": db.contacts("referral", jid),
             "people_links": outreach.people_links(row),
+            "notes": outreach.quick_notes(row, prof, c.get("profile", {}).get("years_experience") or "", resume),
             "searching": bool(db.tasks(ref=jid, kind="find_contacts", states=db.TASK_OPEN, limit=1)),
             "mail_configured": mailer.configured()}
 
@@ -1169,8 +1322,13 @@ def job_email_hr(jid: str, body: EmailHrIn, request: Request):
 def job_referral(jid: str, body: ReferralIn, request: Request):
     if not body.consent:
         raise HTTPException(400, "Tick the permission box to let JobBot draft this request.")
+    link = security.safe_url(body.linkedin)
+    if body.linkedin.strip() and not link:
+        raise HTTPException(400, "The LinkedIn link must start with https://")
+    if not body.name.strip() and link:
+        body.name = outreach.name_from_linkedin(link)
     if not (body.name.strip() or body.email.strip()):
-        raise HTTPException(400, "Give at least the person's name or email.")
+        raise HTTPException(400, "Give at least the person's name, email or LinkedIn profile link.")
     em = body.email.strip().lower()
     if em and not apply_bot.EMAIL_RE.fullmatch(em):
         raise HTTPException(400, "That is not a valid email address")
@@ -1178,7 +1336,7 @@ def job_referral(jid: str, body: ReferralIn, request: Request):
         raise HTTPException(400, f"{em} asked not to be emailed.")
     row = find_row(jid)
     cid = db.contact_add(kind="referral", job_id=jid, company=row["company"], name=body.name.strip()[:200],
-                         email=em or None, linkedin=body.linkedin.strip()[:500] or None, role=body.role.strip()[:200],
+                         email=em or None, linkedin=link[:500] or None, role=body.role.strip()[:200],
                          relation=body.relation.strip()[:200], source="added by you", status="new")
     db.approval_add("referral", "granted", ref=cid, via=via(request),
                     info={"job": jid, "person": body.name, "email": em, "company": row["company"]})
@@ -1259,6 +1417,13 @@ PERMS = {
     "auto_followup": ("Draft a follow-up when an application email gets no reply",
                       "Only a draft, once per application, after the days set in Email account. You approve "
                       "it before it is sent.", "permissions", True),
+    "auto_apply": ("Prepare applications for my best matches automatically",
+                   "After each search JobBot fills the forms and writes the emails for your best new matches "
+                   "(Settings: minimum score, how many per search) and finds HR emails for LinkedIn / Naukri "
+                   "jobs. You tap Submit / Approve in To-do: nothing is sent before that.", "permissions", False),
+    "auto_submit": ("…and submit those forms without asking me",
+                    "Only forms where every question was answered from your profile, with no CAPTCHA, within "
+                    "your daily limit. Emails always wait for your approval.", "permissions", False),
 }
 ALWAYS_ASK = [
     "Applying to a job: you pick the jobs and tick the permission box. In 'check first' mode you also "
@@ -1306,20 +1471,27 @@ def permissions_put(body: dict, request: Request):
 def inbox_items():
     """Everything waiting for you."""
     items = []
-    for a in db.apps(("review", "needs_you", "email_review", "failed"), limit=100):
-        e = db.q1("SELECT id, to_addr, subject, state FROM emails WHERE app_id=%s ORDER BY id DESC LIMIT 1",
-                  (a["id"],)) if a.get("method") == "email" else None
+    apps = db.apps(("review", "needs_you", "email_review", "failed"), limit=100)
+    latest = {}
+    ids = [a["id"] for a in apps if a.get("method") == "email"]
+    if ids:
+        for e in db.q(f"SELECT id, app_id, to_addr, subject, state, LEFT(body, 700) AS preview FROM emails "
+                      f"WHERE app_id IN ({', '.join(['%s'] * len(ids))}) ORDER BY id", ids):
+            latest[e["app_id"]] = e                   # the newest email of each application wins
+    for a in apps:
+        e = latest.get(a["id"])
         kind = {"review": "submit", "needs_you": "answers", "email_review": "email", "failed": "failed"}[a["state"]]
         items.append({"type": kind, "app_id": a["id"], "job_id": a["job_id"], "title": a["title"],
                       "company": a["company"], "method": a.get("method"), "error": a.get("error"),
-                      "missing": a.get("missing") or [], "email": e,
-                      "ts": a.get("finished") or a.get("approved_at")})
+                      "missing": a.get("missing") or [], "email": e, "has_shot": bool(a.get("screenshot")),
+                      "score": a.get("score"), "ts": a.get("finished") or a.get("approved_at")})
     for e in db.q("SELECT e.id, e.kind, e.to_addr, e.subject, e.state, e.error, e.job_id, e.updated, j.title, "
+                  "LEFT(e.body, 700) AS preview, "
                   "j.company FROM emails e LEFT JOIN jobs j ON j.id=e.job_id WHERE e.app_id IS NULL AND "
                   "e.state IN ('draft','failed') ORDER BY e.id DESC LIMIT 50"):
         items.append({"type": "email", "kind": e["kind"], "job_id": e["job_id"], "title": e["title"] or "",
                       "company": e["company"] or e["to_addr"], "error": e["error"], "ts": e["updated"],
-                      "email": {k: e[k] for k in ("id", "to_addr", "subject", "state")}})
+                      "email": {k: e[k] for k in ("id", "to_addr", "subject", "state", "preview")}})
     for mm in db.inbox_list(("interview", "reply", "recruiter", "rejection"), ("new",), limit=30):
         items.append({"type": "mail", "mail": mm, "job_id": mm["job_id"], "title": mm["subject"],
                       "company": mm["from_name"] or mm["from_addr"], "ts": mm["ts"]})
@@ -1459,16 +1631,74 @@ APPLICANT = ["first_name", "last_name", "email", "phone", "location", "linkedin"
              "portfolio", "current_company", "current_title", "notice_period", "current_ctc",
              "expected_ctc", "how_heard", "answers"]
 EDITABLE = {
-    "search": ["keywords", "locations", "exclude_title_words", "sources", "max_jobs_per_source"],
+    "search": ["keywords", "locations", "exclude_title_words", "sources", "max_jobs_per_source",
+               "search_location"],
     "matching": ["min_score", "max_jobs_to_score", "max_jobs_to_tailor", "max_years_gap",
                  "verify_no_fabrication", "prescreen_model"],
     "ollama": ["model", "num_ctx"],
-    "schedule": ["auto_run_every_hours"],
+    "schedule": ["auto_run_every_hours", "auto_run_at", "ai_hours"],
     "jobspy": ["enabled"],
     "profile": ["years_experience"],
     "applicant": APPLICANT,
-    "apply": ["max_per_day", "headless"],
+    "apply": ["max_per_day", "headless", "auto_min_score", "auto_max_per_run"],
 }
+
+
+def _num(lo, hi, kind=int, none_ok=False):
+    def f(v):
+        if v in (None, "") and none_ok:
+            return None
+        n = kind(float(v))
+        if not lo <= n <= hi:
+            raise ValueError(f"must be between {lo} and {hi}")
+        return n
+    return f
+
+
+def _text(n=300):
+    return lambda v: re.sub(r"\s+", " ", str(v or "")).strip()[:n]
+
+
+def _words(n_items=50, n=100):
+    def f(v):
+        items = v if isinstance(v, list) else str(v or "").split(",")
+        return [w for w in dict.fromkeys(_text(n)(x) for x in items) if w][:n_items]
+    return f
+
+
+def _sources(v):
+    bad = [s for s in (v or []) if s not in SOURCES]
+    if bad:
+        raise ValueError(f"unknown source(s): {', '.join(map(str, bad))}")
+    return list(dict.fromkeys(v or []))
+
+
+VALIDATE = {
+    ("search", "keywords"): _words(40, 80), ("search", "locations"): _words(60, 60),
+    ("search", "exclude_title_words"): _words(60, 40), ("search", "sources"): _sources,
+    ("search", "max_jobs_per_source"): _num(1, 100), ("search", "search_location"): _text(80),
+    ("matching", "min_score"): _num(0, 100), ("matching", "max_jobs_to_score"): _num(1, 200),
+    ("matching", "max_jobs_to_tailor"): _num(0, 50), ("matching", "max_years_gap"): _num(0, 30, float),
+    ("matching", "verify_no_fabrication"): bool, ("matching", "prescreen_model"): _text(60),
+    ("ollama", "model"): _text(100), ("ollama", "num_ctx"): _num(2048, 32768),
+    ("schedule", "auto_run_every_hours"): _num(0, 168, float), ("jobspy", "enabled"): bool,
+    ("schedule", "auto_run_at"): lambda v: _clock(v, empty_ok=True),
+    ("schedule", "ai_hours"): lambda v: _window(v),
+    ("profile", "years_experience"): _num(0, 60, float, none_ok=True),
+    ("apply", "max_per_day"): _num(1, 100), ("apply", "headless"): bool,
+    ("apply", "auto_min_score"): _num(40, 100), ("apply", "auto_max_per_run"): _num(1, 30),
+    ("applicant", "answers"): _words(150, 300),
+}
+
+
+def clean_setting(sec, k, v):
+    fn = VALIDATE.get((sec, k)) or (_text(300) if sec == "applicant" else None)
+    if not fn:
+        return v
+    try:
+        return fn(v)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"Settings: {sec} → {k}: {e}") from None
 
 
 @api.get("/settings")
@@ -1496,9 +1726,8 @@ def put_settings(body: dict):
             continue
         for k, v in values.items():
             if k in EDITABLE[sec]:
-                current.setdefault(sec, {})[k] = v
-    bot.SETTINGS.parent.mkdir(exist_ok=True)
-    bot.SETTINGS.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
+                current.setdefault(sec, {})[k] = clean_setting(sec, k, v)
+    security.write_atomic(bot.SETTINGS, json.dumps(current, indent=2, ensure_ascii=False))
     return get_settings()
 
 
@@ -1662,6 +1891,97 @@ def mini_use(body: UseIn):
     return mini_status()
 
 
+# ---------------- security & privacy ----------------
+_git_cache = {"t": 0.0, "files": []}
+
+
+def personal_files_in_git():
+    """Personal files git still tracks (they would be pushed to GitHub with the next push)."""
+    if time.time() - _git_cache["t"] < 600:
+        return _git_cache["files"]
+    try:
+        out = subprocess.run(["git", "ls-files", "--", "my_resume.*", "data", "output", "applications.csv"],
+                             cwd=ROOT, capture_output=True, text=True, timeout=10).stdout.split()
+    except Exception:  # noqa: BLE001
+        out = []
+    _git_cache.update(t=time.time(), files=out)
+    return out
+
+
+class SecurityIn(BaseModel):
+    allow_wifi: Optional[bool] = None
+    ide: Optional[bool] = None
+
+
+@api.get("/security")
+def security_status(request: Request):
+    c = cfg()
+    info = requester(request)
+    m = mailer.load()
+    raw_mail = json.loads(mailer.SETTINGS.read_text(encoding="utf-8")) if mailer.SETTINGS.exists() else {}
+    raw_db = json.loads(db.DB_FILE.read_text(encoding="utf-8")) if db.DB_FILE.exists() else {}
+    state = lambda v: "none" if not v else "encrypted" if security.is_protected(v) else "plain"  # noqa: E731
+    return {
+        "you": {"net": info["net"], "label": security.NET_LABEL.get(info["net"], info["net"]),
+                "via": via(request), "proxied": info["proxied"]},
+        "allow_wifi": bool((c.get("server") or {}).get("allow_wifi")),
+        "allow_internet": bool((c.get("server") or {}).get("allow_internet")),
+        "ide": bool((c.get("ide") or {}).get("enabled")),
+        "secrets": {"access_key": state(TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.exists() else ""),
+                    "gmail_password": state(raw_mail.get("app_password")),
+                    "hunter_key": state(raw_mail.get("hunter_api_key")),
+                    "mysql_password": state(raw_db.get("password"))},
+        "mail_problem": mailer._problem["text"] if m else "",
+        "onedrive": "onedrive" in str(ROOT).lower(),
+        "in_git": personal_files_in_git(),
+        "devices": DEVICES.list(), "logins": LOCKOUT.status(),
+    }
+
+
+@api.put("/security")
+def security_put(body: SecurityIn, request: Request):
+    if body.allow_wifi is not None:
+        write_settings("server", {"allow_wifi": bool(body.allow_wifi)})
+        db.approval_add("security", "granted" if body.allow_wifi else "revoked", ref="allow_wifi", via=via(request),
+                        info={"switch": "Allow plain Wi-Fi connections (not encrypted)"})
+    if body.ide is not None:
+        write_settings("ide", {"enabled": bool(body.ide)})
+        db.approval_add("security", "granted" if body.ide else "revoked", ref="ide", via=via(request),
+                        info={"switch": "Code tab (edit files and run commands on the laptop)"})
+    return security_status(request)
+
+
+@api.post("/security/new-key")
+def security_new_key(request: Request):
+    """A new access key: every other device is logged out (scan the new QR code / login link there)."""
+    global TOKEN
+    new = secrets.token_urlsafe(24)
+    save_token(new)
+    TOKEN = new
+    db.approval_add("security", "granted", ref="new_key", via=via(request),
+                    info={"switch": "New access key: all other devices logged out"})
+    jq.emit("control", "A new access key was made: other devices must log in again")
+    return {"token": new, "message": "New key saved. Other devices must log in again (show_login.bat)."}
+
+
+@api.post("/auto-apply/run")
+def auto_apply_now(request: Request):
+    c = cfg()
+    if not pipeline.perm(c, "auto_apply", False):
+        raise HTTPException(400, "Turn on 'Prepare applications for my best matches automatically' in Permissions first.")
+    if not jq.ok():
+        raise HTTPException(503, "Redis is not running: see Live.")
+    db.approval_add("auto_apply", "granted", ref="now", via=via(request))
+    out = pipeline.auto_prepare(c, log=lambda m: None)
+    n = out["forms"] + out["emails"]
+    msg = (f"Preparing {out['forms']} form(s) and {out['emails']} email(s)" if n else
+           "Your applications waiting in To-do are enough for now: approve or dismiss them first"
+           if out["skipped_full"] else "No new matches above your minimum score to prepare")
+    if out["find_hr"]:
+        msg += f"; looking for HR emails for {out['find_hr']} LinkedIn/Naukri job(s)"
+    return out | {"message": msg}
+
+
 @api.get("/connect")
 def connect_info():
     return {"urls": connect_urls()}
@@ -1730,6 +2050,79 @@ def outreach_tick(c):
         traceback.print_exc()
 
 
+# ---------------- sharing the laptop's AI with StockBot ----------------
+SCHED_POOLS = ("ai", "browser", "net")       # everything but sending emails you already approved
+SCHED_NOTE = "Paused: StockBot's hours. JobBot works {win}"
+
+
+def _clock(v, empty_ok=False):
+    v = str(v or "").strip()
+    if not v and empty_ok:
+        return ""
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", v)
+    if not m:
+        raise ValueError("use HH:MM, e.g. 00:00")
+    return f"{int(m[1]):02d}:{m[2]}"
+
+
+def _window(v):
+    v = str(v or "").strip()
+    if not v:
+        return ""
+    a, _, b = v.partition("-")
+    return f"{_clock(a)}-{_clock(b)}"
+
+
+def in_window(win, t=None):
+    """Is clock time t (default now) inside 'HH:MM-HH:MM'? Windows may cross midnight (15:00-07:00)."""
+    if not win:
+        return True
+    a, b = win.split("-")
+    t = (t or datetime.now()).strftime("%H:%M")
+    return a <= t < b if a <= b else (t >= a or t < b)
+
+
+def ai_allowed(c):
+    """JobBot may use the AI now: inside schedule.ai_hours, or all day on Sat/Sun (market closed)."""
+    s = c.get("schedule") or {}
+    if s.get("weekends_all_day", True) and datetime.now().weekday() >= 5:
+        return True
+    return in_window(s.get("ai_hours") or "")
+
+
+def gpu_schedule_tick(c):
+    """Outside schedule.ai_hours, hold the AI, browser and search workers (they finish their current step
+    and take no new task); release them when JobBot's hours start. Holds set for another reason (training,
+    StockBot answering a question) are left alone."""
+    win = (c.get("schedule") or {}).get("ai_hours") or ""
+    allowed = ai_allowed(c)
+    for pool in SCHED_POOLS:
+        cur = jq.held(pool)
+        if not allowed and not cur:
+            jq.hold(pool, True, SCHED_NOTE.format(win=win))
+            jq.emit("control", f"Paused {jq.POOLS[pool]}: the AI is StockBot's now (JobBot works {win})")
+        elif allowed and cur and cur.startswith("Paused: StockBot's hours"):
+            jq.hold(pool, False)
+            jq.emit("control", f"Resumed {jq.POOLS[pool]}: JobBot's hours ({win})")
+
+
+def auto_run_due(c):
+    """Daily at schedule.auto_run_at, or every auto_run_every_hours; never outside JobBot's AI hours."""
+    s = c.get("schedule") or {}
+    if not pipeline.perm(c, "auto_search") or not ai_allowed(c):
+        return False
+    last = load_state().get("last_auto_run")
+    last = datetime.strptime(last, "%Y-%m-%d %H:%M:%S") if last else None
+    if s.get("auto_run_at"):
+        h, m = map(int, s["auto_run_at"].split(":"))
+        at = datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
+        if at > datetime.now():
+            at -= timedelta(days=1)                   # the most recent time it was due
+        return (not last or last < at) and datetime.now() - at < timedelta(hours=6)
+    hours = float(s.get("auto_run_every_hours") or 0)
+    return hours > 0 and (not last or (datetime.now() - last).total_seconds() >= hours * 3600)
+
+
 def scheduler():
     last_reap, redis_fail = 0.0, 0
     while True:
@@ -1753,14 +2146,9 @@ def scheduler():
             if time.time() - last_reap > 30:
                 jq.reap_orphans()
                 last_reap = time.time()
+            gpu_schedule_tick(c)
             outreach_tick(c)
-            hours = float(c.get("schedule", {}).get("auto_run_every_hours") or 0)
-            if hours <= 0 or not pipeline.perm(c, "auto_search"):
-                continue
-            last = load_state().get("last_auto_run")
-            due = not last or (datetime.now() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
-                               ).total_seconds() >= hours * 3600
-            if due:
+            if auto_run_due(c):
                 save_state(last_auto_run=now())
                 try:
                     pipeline.start_run(c, "schedule")
@@ -1809,12 +2197,24 @@ def connect_urls():
                      "note": "Works anywhere (needs 'tailscale serve'). Best: installable app."})
         urls.append({"kind": "tailscale", "url": f"http://{ts}:{port}",
                      "note": "Works anywhere with Tailscale on"})
-    for ip in lan_ips():
-        urls.append({"kind": "wifi", "url": f"http://{ip}:{port}", "note": "Same Wi-Fi only (no Code tab)"})
+    if (cfg().get("server") or {}).get("allow_wifi"):
+        for ip in lan_ips():
+            urls.append({"kind": "wifi", "url": f"http://{ip}:{port}",
+                         "note": "Same Wi-Fi only, NOT encrypted (no Code tab)"})
     return urls
 
 
-def print_banner(port):
+def login_link(base):
+    """The key goes after '#': browsers never send that part to a server or put it in a Referer."""
+    return f"{base}/#login={TOKEN}"
+
+
+def print_banner(port, show_key=None):
+    """At startup. The access key and QR code only go to a real console window: when JobBot runs hidden
+    (autostart, data/server.log) run show_login.bat to see them."""
+    if show_key is None:
+        show_key = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    (DATA / "connect_qr.png").unlink(missing_ok=True)   # older versions saved the key in this picture
     urls = connect_urls()
     print("\n" + "=" * 64)
     print("  JobBot server is running")
@@ -1822,21 +2222,22 @@ def print_banner(port):
     for u in urls:
         print(f"  {u['kind']:16s} {u['url']}   ({u['note']})")
     print(f"  on this laptop    http://localhost:{port}")
-    print(f"\n  Access token:  {TOKEN}")
     st = db.status()
     print(f"  Database:      {'MySQL ' + st.get('database', '') + ' ok' if st.get('ok') else 'NOT SET UP - open the app, it will ask for your MySQL password' if not st['configured'] else 'ERROR ' + st.get('error', '')}")
     best = urls[0]["url"] if urls else f"http://localhost:{port}"
-    login = f"{best}/?token={TOKEN}"
-    try:
-        import qrcode
-        qr = qrcode.QRCode(border=1)
-        qr.add_data(login)
-        qr.print_ascii(invert=True)
-        qrcode.make(login).save(DATA / "connect_qr.png")
-        print("  Scan with your phone camera (also saved to data\\connect_qr.png)")
-    except Exception:  # noqa: BLE001
-        pass
-    print(f"  Login link: {login}")
+    if show_key:
+        login = login_link(best)
+        try:
+            import qrcode
+            qr = qrcode.QRCode(border=1)
+            qr.add_data(login)
+            qr.print_ascii(invert=True)
+            print("  Scan with your phone camera. Keep this key private: it opens your JobBot.")
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"  Login link: {login}")
+    else:
+        print("  Login link / QR code: run show_login.bat (not written to this log, for your privacy)")
     print("  Live view on this laptop:  python worker.py --watch   (or watch.bat)")
     print("=" * 64 + "\n")
 
@@ -1855,6 +2256,9 @@ def wait_for_port(host, port, seconds=25):
 
 
 if __name__ == "__main__":
+    if "--login" in sys.argv:                 # show_login.bat: the QR code and login link, nothing else
+        print_banner(int(cfg().get("server", {}).get("port", 8000)), show_key=True)
+        sys.exit(0)
     server_cfg = cfg().get("server", {})
     host, port = server_cfg.get("host", "0.0.0.0"), int(server_cfg.get("port", 8000))
     wait_for_port(host, port)

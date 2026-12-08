@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+anthropic>=2.0
+mysql-connector-python>=9.1
+qrcode

@@ -9,7 +9,10 @@ control: an app on the home screen that reaches the laptop from anywhere through
 ```
 
 Nothing is deployed to the internet. Only your Tailscale devices can reach the laptop, and
-every request also needs your access token (`data\token.txt`).
+every request also needs your access key. The key, your MySQL password and your Gmail app password are
+**encrypted with your Windows account** (a copy of the files on OneDrive, a backup or another PC can't be
+used). Plain Wi-Fi is **off** by default, and the internet (Tailscale Funnel, tunnels) is always refused.
+More → **🔒 Security** shows all of this and lets you change it.
 
 **Your app address:** `https://abhisek.taila8570e.ts.net`
 (If you rename the laptop in Tailscale, run `tailscale serve reset` then `tailscale serve --bg 8000`,
@@ -27,7 +30,8 @@ and reinstall the app from the new address.)
    ```
    Redis is a community Windows build of Redis. You never start it yourself: the JobBot server starts
    it, on this laptop only (`127.0.0.1`), in memory only. Every task and step is stored in MySQL.
-2. Start the server: double-click **`start_server.bat`**. It shows the QR code and the login link,
+2. Start the server: double-click **`start_server.bat`**. It shows the QR code and the login link
+   (later, to log in another device, double-click **`show_login.bat`**),
    starts Redis and opens a second console window, **JobBot workers**, where every step of the background
    work is printed. Closing that window is fine: the workers restart hidden (log in `data\logs\worker.log`).
    `watch.bat` opens a read-only console with the same live feed.
@@ -44,7 +48,8 @@ and reinstall the app from the new address.)
 
 ## 2. On the phone
 
-1. Tailscale app **on**, then open `https://abhisek.taila8570e.ts.net/?token=…` (scan the QR code).
+1. Tailscale app **on**, then scan the QR code from `show_login.bat` (it opens
+   `https://abhisek.taila8570e.ts.net/#login=…`; the key after `#` never reaches any server or log).
 2. Chrome menu **⋮ → Install app**.
 
 ---
@@ -63,9 +68,21 @@ matches, and letting the AI answer open questions on forms. These **always ask y
 Every decision (given, refused or taken back) is stored in MySQL (`approvals`) with the device it came
 from, and listed under the switches.
 
-### Waiting for you
-Home shows **🔐 N things waiting for your OK**: forms to submit, questions the bot couldn't answer,
-emails to approve, keyword suggestions. Nothing in that list goes ahead until you act on it.
+### Waiting for you: the To-do tab
+Home shows **N things ready for your OK**, and the **✅ To-do** tab lists them: forms to submit (with the
+screenshot), questions the bot couldn't answer, emails to approve, replies, keyword suggestions. Approve,
+submit or skip right there. Nothing in that list goes ahead until you act on it.
+
+Home also has a **Get set up** checklist (profile, Gmail, auto-apply…) and your funnel
+(matched → applying → applied → interview → offer).
+
+### Auto-apply (off until you turn it on)
+More → **Permissions** → *Auto-apply*. After every search JobBot prepares applications for your best
+matches (score at least 75, at most 5 per search; change both in Settings → Apply profile): it fills the
+form and waits for your **Submit**, or drafts the email to HR and waits for your **Approve**. Jobs on sites
+that need your login (LinkedIn, Naukri…) get a referral search instead. It never applies twice to the same
+job and never sends an email without your approval. *Auto-submit* (a second switch, off) lets it submit
+forms without the screenshot step. Home → **Prepare applications now** runs it at once.
 
 ### See everything: the Live tab
 - **Workers:** what each background worker is doing right now, and its current step.
@@ -124,8 +141,9 @@ resume and the posting, and JobBot attaches your tailored resume PDF. Then it wa
 3. The email goes out from **your own mailbox**, so a copy is in your Sent folder.
 
 Set it up once in More → **Email account**: your Gmail address and a Google **app password**
-(Google Account → Security → 2-Step Verification → App passwords). The password stays on the laptop
-(`data\mail.json`). *Send me a test email* sends only to yourself. Emails count toward the daily limit.
+(Google Account → Security → 2-Step Verification → App passwords). The password stays on the laptop,
+encrypted (`data\mail.json`). If you change the mail server or address, the saved password is removed
+(it is only ever sent to the server you typed it for): enter it again. *Send me a test email* sends only to yourself. Emails count toward the daily limit.
 The AI never adds skills or numbers that aren't in your resume: sentences that do are removed, and the
 record of the application says which.
 
@@ -174,7 +192,8 @@ The other learning (👍/👎, edits → lessons you approve) works as before in
 - **↻ Restart server** after you change the server's code; the app reconnects by itself.
 
 For safety the Code tab only works through Tailscale (the `https://…ts.net` address) or on the laptop,
-never over plain Wi-Fi. Turn it off with `ide: enabled: false` in `config.yaml`.
+never over plain Wi-Fi. It never shows or opens the files holding your key and passwords, and every save,
+delete and command is in your decision log. Turn it off in More → **Security**.
 
 ### Option B: Termux
 Same project, from the phone's terminal. In Termux:
@@ -208,9 +227,11 @@ then **Shell → git pull** on the laptop.
 | "Can't reach your laptop" | Laptop on and awake? Tailscale on (both)? Server running (`data\server.log`)? |
 | App opens the database setup | MySQL not set up yet, or the `MySQL94` service is stopped (Windows Services) |
 | "Ollama off" | Start the Ollama app on the laptop |
-| Asked to log in again | Scan the QR code again, or paste the token from `data\token.txt` |
-| Lost or leaked the token | Delete `data\token.txt` and restart the server: a new token, old devices logged out |
-| Code tab says "only through Tailscale" | Open the app from the `https://…ts.net` address, not the Wi-Fi `http://10…` one |
+| Asked to log in again | Double-click `show_login.bat` on the laptop and scan the QR code |
+| Lost a phone or shared the key | More → **Security** → **New key**: every other device is logged out |
+| "Not allowed from this network" | You opened the Wi-Fi `http://192.168…` / `http://10…` address: use `https://…ts.net`, or allow Wi-Fi in More → Security |
+| "Too many wrong keys" | That device typed a wrong key 20 times: wait 15 minutes, or restart the server |
+| Gmail / database "can't read the saved password" | The files were copied from another PC or Windows user: enter the password again (More → Email account / Database) |
 | An application keeps "needing you" | The form has a CAPTCHA, a login or custom widgets: tap **Open form ↗** and finish it yourself |
 | A run is slow | Normal: 20–45 s per analysed job on the GPU, 1–2 min per tailored job. If it's minutes per job, the model isn't fully on the GPU: check `num_gpu: 99` in `config.yaml` and that nothing else uses the GPU |
 | Live says "Queue (Redis) not running" | `winget install taizod1024.redis-windows-fork`, then restart the server (it starts Redis itself) |

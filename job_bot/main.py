@@ -10,6 +10,7 @@ Usage:
   python main.py skills                    # skills to study, from recent job searches
 """
 import argparse
+import copy
 import json
 import os
 import sys
@@ -35,16 +36,24 @@ class Stopped(Exception):
     pass
 
 
+_cfg_cache = {"key": None, "cfg": None}
+
+
 def load_cfg():
-    """config.yaml = defaults; data/settings.json (written by the app) overrides them."""
-    cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
-    if SETTINGS.exists():
-        for section, values in json.loads(SETTINGS.read_text(encoding="utf-8")).items():
-            if isinstance(values, dict):
-                cfg.setdefault(section, {}).update(values)
-            else:
-                cfg[section] = values
-    return cfg
+    """config.yaml = defaults; data/settings.json (written by the app) overrides them.
+    Parsed again only when one of the two files changes (it is read on every request)."""
+    files = (ROOT / "config.yaml", SETTINGS)
+    key = tuple((f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else None for f in files)
+    if key != _cfg_cache["key"]:
+        cfg = yaml.safe_load(files[0].read_text(encoding="utf-8"))
+        if SETTINGS.exists():
+            for section, values in json.loads(SETTINGS.read_text(encoding="utf-8")).items():
+                if isinstance(values, dict):
+                    cfg.setdefault(section, {}).update(values)
+                else:
+                    cfg[section] = values
+        _cfg_cache.update(key=key, cfg=cfg)
+    return copy.deepcopy(_cfg_cache["cfg"])          # callers may change their copy
 
 
 def llm_options(cfg):

@@ -7,7 +7,10 @@
   3. send   (mail worker) sends it over SMTP only if the email still matches that fingerprint
                           (any later edit needs a new approval), then marks the job Applied.
 
-Your mailbox login stays on this laptop (data/mail.json, never in git or in the app's responses).
+Your mailbox login stays on this laptop (data/mail.json, never in git or in the app's responses), and the
+app password is stored encrypted with your Windows account (security.py), so a copy of the file (OneDrive,
+a backup) can't be used. If the mail server or address is changed, the saved password is dropped: it is
+only ever sent to the server you typed it for.
 Gmail: turn on 2-step verification, create an App Password (Google Account -> Security -> App
 passwords) and use it here instead of your normal password.
 """
@@ -16,6 +19,8 @@ import json
 import re
 import smtplib
 import ssl
+import random
+import time
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
@@ -23,6 +28,7 @@ from pathlib import Path
 import agent
 import apply_bot
 import db
+import security
 import utils
 
 ROOT = Path(__file__).parent
@@ -34,14 +40,39 @@ DEFAULTS = {"address": "", "display_name": "", "smtp_host": "smtp.gmail.com", "s
             # outreach (outreach.py): follow-ups, referral requests, replies
             "followup_days": 5, "outreach_max_per_day": 10, "hunter_api_key": "", "college": ""}
 SECRETS = ("app_password", "hunter_api_key")
+# where the password is sent: if any of these change, the saved password is dropped (enter it again)
+PASSWORD_BOUND = ("address", "smtp_host", "smtp_port", "security", "imap_host", "imap_port")
 LOCAL = ("127.0.0.1", "localhost", "::1")
+_problem = {"text": ""}
 
 
 # ---------------- your mailbox settings ----------------
+def _write(s):
+    stored = {k: (security.protect(v) if k in SECRETS and v else v) for k, v in s.items()}
+    security.write_atomic(SETTINGS, json.dumps(stored, indent=2))
+
+
 def load():
+    """Your settings with the secrets decrypted (in memory only)."""
     s = dict(DEFAULTS)
-    if SETTINGS.exists():
-        s |= json.loads(SETTINGS.read_text(encoding="utf-8"))
+    if not SETTINGS.exists():
+        return s
+    raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    s |= raw
+    plain_on_disk = False
+    _problem["text"] = ""
+    for k in SECRETS:
+        v = raw.get(k) or ""
+        try:
+            s[k] = security.unprotect(v)
+        except security.SecretError as e:
+            s[k], _problem["text"] = "", str(e)
+        plain_on_disk |= bool(v) and not security.is_protected(v)
+    if plain_on_disk and security.DPAPI:            # saved by an older JobBot: encrypt it now
+        try:
+            _write(s)
+        except OSError:
+            pass
     return s
 
 
@@ -49,7 +80,7 @@ def public():
     s = load()
     return {k: v for k, v in s.items() if k not in SECRETS} | {
         "has_password": bool(s.get("app_password")), "has_hunter_key": bool(s.get("hunter_api_key")),
-        "configured": configured(s)}
+        "configured": configured(s), "encrypted": security.DPAPI, "problem": _problem["text"]}
 
 
 def configured(s=None):
@@ -59,23 +90,43 @@ def configured(s=None):
 
 
 def save(new):
-    s = load()
+    old = load()
+    s = dict(old)
     for k in DEFAULTS:
         if k in new and new[k] is not None:
             if k in SECRETS and not str(new[k]).strip():
                 continue                      # empty = keep the stored password / key
-            s[k] = new[k].strip() if isinstance(new[k], str) else new[k]
-    s["smtp_port"] = int(s.get("smtp_port") or 587)
-    for k, lo, hi in (("imap_port", 1, 65535), ("inbox_every_minutes", 0, 1440), ("inbox_days", 1, 60),
-                      ("followup_days", 0, 30), ("outreach_max_per_day", 0, 50)):
-        s[k] = max(lo, min(hi, int(s.get(k) if s.get(k) not in (None, "") else DEFAULTS[k])))
+            v = new[k].strip() if isinstance(new[k], str) else new[k]
+            if isinstance(DEFAULTS[k], bool):
+                v = bool(v)
+            elif isinstance(DEFAULTS[k], str):
+                v = re.sub(r"[\r\n\t]+", " ", str(v)).strip()[:300]     # no header injection via line breaks
+            s[k] = v
+    try:
+        s["smtp_port"] = max(1, min(65535, int(s.get("smtp_port") or 587)))
+        for k, lo, hi in (("imap_port", 1, 65535), ("inbox_every_minutes", 0, 1440), ("inbox_days", 1, 60),
+                          ("followup_days", 0, 30), ("outreach_max_per_day", 0, 50)):
+            s[k] = max(lo, min(hi, int(s.get(k) if s.get(k) not in (None, "") else DEFAULTS[k])))
+    except (TypeError, ValueError):
+        raise ValueError("Ports, minutes and days must be whole numbers") from None
+    s["address"] = s["address"].lower()
+    if s["address"] and not apply_bot.EMAIL_RE.fullmatch(s["address"]):
+        raise ValueError("That is not a valid email address")
+    for k in ("smtp_host", "imap_host"):
+        if s[k] and not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", s[k]):
+            raise ValueError(f"{k.replace('_', ' ').upper()}: only a host name, like smtp.gmail.com")
     if s["security"] not in ("starttls", "ssl", "none"):
         raise ValueError("security must be starttls, ssl or none")
     if s["security"] == "none" and s["smtp_host"] not in LOCAL:
         raise ValueError("Unencrypted SMTP is only allowed to this laptop (testing). Use starttls or ssl.")
-    SETTINGS.parent.mkdir(exist_ok=True)
-    SETTINGS.write_text(json.dumps(s, indent=2), encoding="utf-8")
-    return public()
+    # Never send a saved password to a server (or for an address) it wasn't typed for: someone with your
+    # access key could otherwise point JobBot at their own server and capture it.
+    cleared = False
+    if old.get("app_password") and not str(new.get("app_password") or "").strip() and any(
+            str(s.get(k)) != str(old.get(k)) for k in PASSWORD_BOUND):
+        s["app_password"], cleared = "", True
+    _write(s)
+    return public() | {"password_cleared": cleared}
 
 
 # ---------------- the fingerprint you approve ----------------
@@ -114,7 +165,7 @@ def strip_headers(body):
     return "\n".join(lines).strip(), found
 
 
-def write_draft(cfg, row, prof, resume, cover_text, llm):
+def write_draft(cfg, row, prof, resume, cover_text, llm, ask_referral=False, cover_attached=False):
     a = row.get("analysis") or {}
     name = prof.get("full_name") or ""
     system = ("Write a short, professional job application email in the first person, for the candidate. "
@@ -123,6 +174,11 @@ def write_draft(cfg, row, prof, resume, cover_text, llm):
               "and close politely with the candidate's name, phone and LinkedIn. If the posting asks for a "
               "specific subject line or specific information, follow it exactly. Never invent experience, "
               "numbers, employers or skills. No placeholders. subject: a clear subject line. JSON.")
+    if cover_attached:
+        system += " Say that the resume AND a cover letter are attached."
+    if ask_referral:
+        system += (" Just before the closing, add ONE polite sentence: if they are not the right person, could "
+                   "they refer the candidate for this role or forward the profile to the hiring manager.")
     user = (f"JOB:\n{agent._job_text(utils_job(row))[:3500]}\n\nHOW THE POSTING SAYS TO APPLY: "
             f"{a.get('how_to_apply') or '(not stated)'}\n\nCANDIDATE: {name} · {prof.get('phone', '')} · "
             f"{prof.get('linkedin', '')}\n\nRESUME:\n{resume}\n\nCOVER LETTER (reference):\n{cover_text[:1500]}")
@@ -168,19 +224,33 @@ def h_draft(ctx):
     prof = apply_bot.applicant(cfg, resume)
     ctx.check()
     trace("draft", "The AI is writing the email from your resume and the job posting")
-    subject, body, removed = write_draft(cfg, row, prof, resume, cover_text, main.make_llm(cfg))
+    p = ctx.payload
+    with_cover = bool(p.get("cover_letter")) or bool(load().get("attach_cover_letter"))
+    subject, body, removed = write_draft(cfg, row, prof, resume, cover_text, main.make_llm(cfg),
+                                         ask_referral=bool(p.get("ask_referral")), cover_attached=with_cover)
     if removed:
         trace("honesty", f"Removed {len(removed)} sentence(s) your resume doesn't back up (a skill you don't "
                          "list, or a number the AI made up)", removed=removed)
     person = utils.slug(prof.get("full_name") or "Resume", 30)
     att = [{"name": f"{person}_Resume.pdf", "path": str(pdf)}]
-    if load().get("attach_cover_letter"):
+    if with_cover:
         att.append({"name": f"{person}_Cover_Letter.pdf", "path": str(cover_pdf)})
     db.x("UPDATE emails SET state='replaced', updated=%s WHERE app_id=%s AND state IN ('draft','failed')",
          (db.now(), app["id"]))
     eid = db.email_create(row["id"], app["id"], to, subject, body, att)
     db.app_update(app["id"], state="email_review", email_id=eid, finished=db.now())
     db.add_event(row["id"], "email:drafted", f"to {to}: {subject}")
+    import bulkmail
+    if bulkmail.auto_send_ok(p):
+        waiting = db.q1("SELECT COUNT(*) n FROM emails WHERE kind='application' AND state IN ('approved','sending')")["n"]
+        if bulkmail.slots_left(cfg) - waiting > 0:
+            trace("approved", f"Sending by itself: part of your one-tap bulk email (permission #{p['batch']})",
+                  email_id=eid)
+            approve(eid, f"one-tap bulk email (permission #{p['batch']})", pace=True)
+            return {"email_id": eid, "auto_sent": True}
+        trace("waiting", "Today's sending limit is reached: this draft waits in To-do (tap Approve & send all "
+                         "tomorrow, or raise the limit in Settings)", email_id=eid)
+        return {"email_id": eid, "auto_sent": False}
     trace("waiting", f"Draft ready: \"{subject}\". Waiting for you to read and approve it (nothing is sent "
                      "until you do)", email_id=eid, subject=subject, to=to)
     return {"email_id": eid}
@@ -237,7 +307,7 @@ def cancel(eid, via=""):
     return {"ok": True}
 
 
-def approve(eid, via=""):
+def approve(eid, via="", pace=False):
     """Record your approval of this exact email and queue it for sending."""
     import jobqueue as jq
     e = db.email_get(eid)
@@ -262,8 +332,8 @@ def approve(eid, via=""):
         db.app_update(e["app_id"], state="sending")
         apply_bot.Trace(e["app_id"])("approved", f"You approved sending this email to {e['to_addr']} "
                                                  f"(permission #{aid}, fingerprint {h[:12]}…)", approval=aid)
-    tid = jq.enqueue("send_email", f"Send email to {e['to_addr'][:60]}", {"email_id": eid}, ref=str(eid),
-                     urgent=True)
+    tid = jq.enqueue("send_email", f"Send email to {e['to_addr'][:60]}", {"email_id": eid, "pace": pace},
+                     ref=str(eid), urgent=not pace)
     return {"approval_id": aid, "task_id": tid}
 
 
@@ -351,6 +421,12 @@ def h_send(ctx):
     if db.blocked_address(e["to_addr"]):
         db.email_update(eid, state="cancelled", error="This address asked not to be emailed.")
         raise jq.NeedsPermission(f"{e['to_addr']} asked not to be emailed: not sent.")
+    if ctx.payload.get("pace"):           # bulk: never a burst of emails (Gmail flags that as spam)
+        wait = random.randint(20, 45)
+        ctx.step(f"Waiting {wait} s before sending (bulk emails are spaced out)")
+        for _ in range(wait):
+            time.sleep(1)
+            ctx.check()
     ctx.check()
     db.email_update(eid, state="sending")
     msg = build_message(e, s)

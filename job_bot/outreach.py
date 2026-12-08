@@ -17,7 +17,7 @@ the people.
 """
 import re
 from html import unescape
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, unquote, urljoin, urlparse
 
 import requests
 
@@ -25,6 +25,7 @@ import agent
 import apply_bot
 import db
 import mailer
+import security
 import utils
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -138,11 +139,12 @@ def has_mx(domain):
 
 def fetch(url):
     try:
-        r = requests.get(url, headers=UA, timeout=12, allow_redirects=True)
+        # never this laptop or your network, also after redirects (a posting could point anywhere)
+        r = security.safe_get(url, headers=UA, timeout=12)
         if r.status_code < 400 and "html" in r.headers.get("content-type", "html"):
             t = r.text                                # huge pages: the start and the footer (legal name)
             return r.url, t if len(t) <= 2_000_000 else t[:1_500_000] + t[-500_000:]
-    except requests.RequestException:
+    except (requests.RequestException, security.UnsafeURL):
         pass
     return None, ""
 
@@ -282,6 +284,10 @@ def h_find_contacts(ctx):
         if c["email"] not in have:
             db.contact_add(kind="hr", job_id=jid, company=row["company"], status="new", **c)
     db.add_event(jid, "contacts:found", f"{len(found)} HR address(es)" + (f" on {domain}" if domain else ""))
+    if ctx.payload.get("batch"):          # part of a one-tap bulk email: continue with the best address
+        import bulkmail
+        tid = bulkmail.after_lookup(ctx, db.get_job(jid))
+        return {"found": len(found), "domain": domain, "bulk_email_task": tid}
     ctx.step(f"Done: {len(found)} address(es). Pick one in the app; nothing is sent until you approve the email.")
     return {"found": len(found), "domain": domain}
 
@@ -311,6 +317,34 @@ def people_links(row):
                          "url": g(f'site:linkedin.com/in "{company}" "{college}"')})
         links.insert(1, {"label": f"Alumni at {company} (LinkedIn app)", "url": li(f"{company} {college}")})
     return links
+
+
+def name_from_linkedin(url):
+    """'https://www.linkedin.com/in/priya-sharma-1a2b3c/' -> 'Priya Sharma' (just the link, no scraping)."""
+    m = re.search(r"linkedin\.com/in/([^/?#]+)", url or "", re.I)
+    if not m:
+        return ""
+    parts = [w for w in re.split(r"[-_]+", unquote(m.group(1))) if w.isalpha() and len(w) > 1]
+    return " ".join(w.capitalize() for w in parts[:3])
+
+
+def quick_notes(row, prof, years="", resume=""):
+    """Ready-to-paste messages for anyone at the company (no AI, nothing invented): a LinkedIn connection
+    note (under 200 characters, the limit for free accounts) and a referral message for after they accept."""
+    name = (prof.get("full_name") or "").strip()
+    role = (row.get("title") or "this role").strip()[:70]
+    company = (row.get("company") or "your company").strip()[:40]
+    stack = ", ".join((agent.resume_skills(resume) if resume else [])[:2])
+    what = f"developer ({stack})" if stack else "software developer"
+    exp = f" with {years}+ years' experience" if years else ""
+    note = f"Hi, I'm {name.split()[0] if name else 'a developer'}, a {what}{exp}. I'm applying for {role} at "            f"{company} and would value connecting with you."
+    if len(note) > 200:
+        note = f"Hi, I'm applying for {role} at {company} and would value connecting with you."[:200]
+    url = row.get("url") if str(row.get("url") or "").startswith("http") else ""
+    message = (f"Hi, thanks for connecting! I'm {name or 'a developer'}, a {what}{exp}. I'm applying for the "
+               f"{role} role at {company}{' (' + url + ')' if url else ''}. If you think I'd be a good fit, would "
+               "you be open to referring me? I'm happy to send my resume and a short summary. Thank you!")
+    return {"connection_note": note, "referral_message": message}
 
 
 # ---------------- drafts (AI) ----------------

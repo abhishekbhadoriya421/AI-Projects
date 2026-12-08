@@ -318,6 +318,18 @@ def h_digest(ctx):
     db.log(run_id, "✔ " + text)
     jq.emit("run", text, run=run_id)
     try:
+        prep = auto_prepare(cfg, log=ctx.step)
+        if prep.get("forms") or prep.get("emails"):
+            msg = (f"Auto-apply: {prep['forms']} form(s) and {prep['emails']} email(s) prepared for your best "
+                   "matches: approve them in To-do")
+            db.log(run_id, msg)
+            jq.emit("waiting", msg, run=run_id)
+        digest["auto_apply"] = prep
+    except Exception as e:  # noqa: BLE001 - never lose the digest because of it
+        if isinstance(e, (jq.Cancelled, jq.Interrupted)):
+            raise
+        ctx.step(f"(auto-apply skipped: {e})")
+    try:
         import skills
         skills.daily_report(cfg, bot.make_llm(cfg), ctx.step)
     except Exception as e:  # noqa: BLE001 - the report is a bonus
@@ -356,3 +368,72 @@ def h_suggest(ctx):
                              if 2 < len(k.strip()) < 50 and k.strip().lower() not in low))[:8]
     ctx.step(f"Suggested: {', '.join(kws) or 'nothing new'} (waiting for your approval in the app)")
     return {"keywords": kws, "why": out.get("why", "")}
+
+
+# ---------------- auto-apply: prepare applications for your best matches ----------------
+OPEN_PREPARED = ("queued", "filling", "review", "drafting", "email_review", "needs_you")
+
+
+def auto_prepare(cfg, log=print):
+    """Your permission 'Prepare applications for my best matches automatically' (off by default).
+    For the best recent matches it creates an application exactly like tapping Apply for me:
+      form   -> a browser worker fills it and stops for your Submit (or submits, if you also allowed
+                'submit those forms without asking me': only fully answered forms, no CAPTCHA, daily limit)
+      email  -> the AI writes the email; it waits for your approval
+      manual -> (LinkedIn / Naukri / Workday) it looks for the company's HR email, so you can email them
+    It never touches a job you applied to, skipped, or whose application you cancelled."""
+    out = {"forms": 0, "emails": 0, "find_hr": 0, "skipped_full": False}
+    if not perm(cfg, "auto_apply", False):
+        return out
+    import mailer
+    a = cfg.get("apply") or {}
+    min_score, cap = int(a.get("auto_min_score", 75)), int(a.get("auto_max_per_run", 5))
+    direct = perm(cfg, "auto_submit", False)
+    waiting = db.q1(f"SELECT COUNT(*) n FROM applications WHERE state IN ({', '.join(['%s'] * len(OPEN_PREPARED))})",
+                    OPEN_PREPARED)["n"]
+    room = max(0, 2 * cap - waiting)            # don't pile up more than you can look at
+    if room <= 0:
+        out["skipped_full"] = True
+        log(f"Auto-apply: {waiting} application(s) already wait for you: approve or dismiss them first")
+        return out
+    rows = db.q("SELECT * FROM jobs WHERE status IN ('scored','ready') AND score >= %s AND first_seen >= %s "
+                "ORDER BY score + COALESCE(shortlist_chance,0)/2 DESC LIMIT 80",
+                (min_score, db.now() - __import__("datetime").timedelta(days=14)))
+    mail_ok = mailer.configured()
+    for r in rows:
+        if out["forms"] + out["emails"] >= min(cap, room):
+            break
+        if db.app_for_job(r["id"]):
+            continue                            # applied, in progress or cancelled by you: never again
+        job = bot.job_from_row(r)
+        how = apply_bot.detect_method(job, r.get("analysis"))
+        where = f"{r['title'][:60]} @ {r['company'][:30]}"
+        if how["method"] == "manual":
+            if out["find_hr"] < cap and not db.contacts("hr", r["id"]) and                     not db.tasks(ref=r["id"], kind="find_contacts", limit=1):
+                jq.enqueue("find_contacts", f"Find HR email: {where}", {"job_id": r["id"]}, ref=r["id"])
+                out["find_hr"] += 1
+            continue
+        if how["method"] == "email" and not mail_ok:
+            continue
+        mode = "auto" if direct and how["method"] == "form" else "review"
+        app_id = db.app_create(r["id"], mode, how["method"])
+        pid = db.approval_add("apply", "granted", ref=r["id"], via="auto-apply (your permission)",
+                              info={"app_id": app_id, "title": r["title"], "company": r["company"],
+                                    "method": how["method"], "target": how["target"], "mode": mode, "auto": True})
+        db.app_update(app_id, approval_id=pid)
+        apply_bot.Trace(app_id)("approved", "Prepared automatically for one of your best matches (score "
+                                f"{r['score']}), with your 'auto-apply' permission #{pid}. " +
+                                ("It submits only if every question is answered." if mode == "auto" else
+                                 "Nothing is submitted or sent until you approve it."), mode=mode)
+        db.update_job(r["id"], apply_method=how["method"], apply_target=how["target"][:500],
+                      next_action=how["action"][:300])
+        db.add_event(r["id"], "apply:auto", f"Prepared automatically ({how['method']}, {mode})")
+        if how["method"] == "form":
+            jq.enqueue("apply", f"Auto-apply: {where}", {"app_id": app_id}, ref=str(app_id))
+            out["forms"] += 1
+        else:
+            jq.enqueue("draft_email", f"Auto-apply email: {where}", {"app_id": app_id, "to": how["target"]},
+                       ref=str(app_id))
+            out["emails"] += 1
+        log(f"Auto-apply: prepared {how['method']} application for {where} (score {r['score']})")
+    return out

@@ -1,0 +1,56 @@
+name: Build PyPocket APK
+
+# Builds the Android Python IDE in pyide_android/ and attaches the APK to the run.
+# Runs on every push that touches the app, or manually from the Actions tab
+# (manual runs need this file on the default branch).
+on:
+  push:
+    paths:
+      - "pyide_android/**"
+      - ".github/workflows/build-pyide-apk.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: pyide_android
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Chaquopy runs pip with a build-machine Python whose major.minor
+      # must equal the app's embedded Python (3.10).
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/PyPocket-arm64.apk
+          ls -lh dist
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PyPocket-apk
+          path: pyide_android/dist/PyPocket-arm64.apk
+          retention-days: 30

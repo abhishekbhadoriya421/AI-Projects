@@ -41,7 +41,8 @@ GMAIL_QUERY = ("(from:linkedin.com OR from:naukri.com OR from:indeed.com OR from
                "OR subject:interview OR subject:application OR subject:applied OR subject:job OR subject:jobs "
                "OR subject:hiring OR subject:opportunity OR subject:opening OR subject:position OR subject:role "
                "OR subject:resume OR subject:CV OR subject:referral OR subject:shortlisted OR subject:candidature "
-               "OR subject:assessment)")
+               "OR subject:assessment OR from:mailer-daemon OR from:postmaster OR subject:undeliverable "
+               "OR subject:delivery)")
 NOREPLY = re.compile(r"no-?reply|do-?not-?reply|notification|newsletter|digest|marketing|updates?@|news@|"
                      r"alerts?@|mailer|info@", re.I)
 REJECTION = re.compile(r"unfortunately|regret to inform|not (be )?moving forward|decided to (move|proceed) forward "
@@ -59,6 +60,8 @@ LI_JOB = re.compile(r"linkedin\.com/(?:comm/)?jobs/view/(?:[^/?\s\"'<>]*?-)?(\d{
 NK_JOB = re.compile(r"naukri\.com/(job-listings-[a-z0-9-]+?-(\d{9,}))(?=[^a-z0-9-]|$)", re.I)
 # where the earlier messages quoted in a reply start: "On Mon, 1 Dec 2026, X <x@y.com> wrote:" (may wrap)
 QUOTE_HEADER = re.compile(r"(?:^|\s)On\s.{5,300}?\bwrote:\s*$", re.S)
+BOUNCE_FROM = re.compile(r"mailer-daemon|postmaster|mail delivery", re.I)
+ADDR = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)+")
 HEADERS_ONLY = "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM DATE SUBJECT)])"
 
 
@@ -101,6 +104,68 @@ def search(m, s, days):
         typ, data = m.uid("search", None, "SINCE", (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y"))
         uids = (data[0] or b"").split() if typ == "OK" else []
     return list(dict.fromkeys(uids))[-250:]
+
+
+def parse_bounce(msg, frm, frm_name):
+    """A "message not delivered" report (DSN) -> (failed addresses, Message-IDs of the original mail,
+    reason), or None if this isn't a bounce."""
+    if not (BOUNCE_FROM.search(f"{frm} {frm_name}") or msg.get_content_type() == "multipart/report"):
+        return None
+    addrs, ids, reason = set(), set(), ""
+    for h in msg.get_all("X-Failed-Recipients") or []:
+        addrs |= {a.lower() for a in ADDR.findall(str(h))}
+    for part in msg.walk():
+        ct = part.get_content_type()
+        if ct == "message/delivery-status":
+            for block in part.get_payload() or []:
+                for key in ("Final-Recipient", "Original-Recipient"):
+                    if block.get(key):
+                        addrs |= {a.lower() for a in ADDR.findall(str(block.get(key)))}
+                if block.get("Diagnostic-Code") and not reason:
+                    reason = re.sub(r"^\s*smtp;\s*", "", str(block.get("Diagnostic-Code")), flags=re.I)
+        elif ct in ("message/rfc822", "text/rfc822-headers"):
+            inner = part.get_payload()
+            inner = inner[0] if isinstance(inner, list) and inner else inner
+            if hasattr(inner, "get"):
+                raw = str(inner.get("Message-ID") or "")
+            else:
+                m = re.search(r"^Message-ID:\s*(<[^>]+>)", str(inner), re.I | re.M)
+                raw = m.group(1) if m else ""
+            ids |= set(re.findall(r"<[^>]+>", raw))
+    if not reason:   # Gmail's text part: "The response from the remote server was: 554 5.7.1 ..."
+        plain, _ = body_text(msg)
+        m = re.search(r"response (?:from the remote server )?was:\s*(.+)", plain or "", re.I)
+        reason = m.group(1).strip() if m else ""
+        if not addrs:
+            m = re.search(r"delivered to\s+(\S+@\S+?)[\s,.]", plain or "", re.I)
+            addrs |= {m.group(1).lower()} if m else set()
+    return addrs, ids, re.sub(r"\s+", " ", reason)[:400] or "the receiving server rejected it"
+
+
+def handle_bounce(eid, addr, reason, ctx):
+    """The email couldn't be delivered: show it as failed, put the job back to Ready and never use that
+    address again (the bounce report is proof it doesn't exist / doesn't accept mail)."""
+    e = db.email_get(eid)
+    if not e or e["state"] != "sent":
+        return False
+    why = f"Bounced: {addr} doesn't accept mail ({reason})"
+    db.email_update(eid, state="bounced", error=why[:1000])
+    if e.get("app_id"):
+        db.app_update(e["app_id"], state="failed", error=f"Email not delivered. {why}"[:500])
+        apply_bot.Trace(e["app_id"])("bounced", f"Not delivered: {why}. Try another HR address or apply on "
+                                                f"the job page.")
+    if e.get("job_id") and (e.get("kind") or "application") == "application":
+        db.update_job(e["job_id"], status="ready", note=f"Email to {addr} bounced: find another address")
+    if e.get("job_id"):
+        db.add_event(e["job_id"], "email:bounced", why[:300])
+    rows = db.q("SELECT id FROM contacts WHERE email=%s", (addr,))
+    for c in rows:
+        db.contact_update(c["id"], do_not_contact=1, status="bounced", note=why[:500])
+    if not rows:
+        db.contact_add(kind="hr", email=addr, do_not_contact=1, status="bounced", source="email bounced",
+                       note=why[:500])
+    ctx.step(f"Bounce: email #{eid} to {addr} was not delivered ({reason[:120]}). Address blocked.")
+    return True
 
 
 def fingerprint(msg):
@@ -383,6 +448,20 @@ def h_inbox(ctx):
                     text_links = text
                 own = own_text(plain) if plain else own_text(html_with_links(drop_quoted_html(html)) if html else "")
                 refs = re.findall(r"<[^>]+>", f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}")
+                bounce = parse_bounce(msg, frm, frm_name)
+                if bounce:
+                    b_addrs, b_ids, reason = bounce
+                    hits = {(our_ids[i], None) for i in b_ids if i in our_ids}
+                    hits |= {(sent_to[a], a) for a in b_addrs if a in sent_to}
+                    for eid, a in hits:
+                        a = a or (db.email_get(eid) or {}).get("to_addr", "").lower()
+                        if handle_bounce(eid, a, reason, ctx):
+                            stats["bounced"] = stats.get("bounced", 0) + 1
+                    db.inbox_add(msg_hash=h, message_id=mid[:400], ts=db.now(), from_addr=frm[:320],
+                                 from_name=frm_name[:200], subject=subject, kind="bounce", state="done",
+                                 snippet=f"{', '.join(sorted(b_addrs))}: {reason}"[:400], job_id=None,
+                                 email_id=next(iter(hits))[0] if hits else None, jobs_found=0)
+                    continue
                 kind, replying_to = classify(frm, subject, own, refs, our_ids, sent_to, text_links)
                 stats[kind] = stats.get(kind, 0) + 1
                 try:

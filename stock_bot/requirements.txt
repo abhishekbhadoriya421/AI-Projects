@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+yfinance
+pandas
+numpy
+openpyxl          # reads Groww's Excel holdings statement
+qrcode            # QR code for logging in the phone
+pillow
+scikit-learn      # the Find prediction model
+rapidocr_onnxruntime
+pypdf
+python-docx

@@ -1,0 +1,3 @@
+# access key, database, logs, caches: never commit
+data/
+__pycache__/

@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1117">
+  <meta name="referrer" content="no-referrer">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -19,16 +20,15 @@
     <div class="conn" id="conn" title="Connection to your laptop"><span class="dot"></span><span id="connText">…</span></div>
   </header>
 
-  <div id="offline" class="banner hidden">Can't reach your laptop. Check that it's on and connected (Tailscale / Wi-Fi).</div>
+  <div id="offline" class="banner hidden">Can't reach your laptop. Check that it's on and that Tailscale is on (both devices).</div>
 
   <main id="view"></main>
 
   <nav class="tabbar" id="tabbar">
     <a href="#home" data-tab="home"><span class="ico">🏠</span><span>Home</span><b class="badge hidden" id="homeBadge"></b></a>
     <a href="#jobs" data-tab="jobs"><span class="ico">💼</span><span>Jobs</span></a>
-    <a href="#live" data-tab="live"><span class="ico">📡</span><span>Live</span><b class="badge hidden busy" id="liveBadge"></b></a>
-    <a href="#chat" data-tab="chat"><span class="ico">💬</span><span>AI</span></a>
-    <a href="#code" data-tab="code"><span class="ico">🧑‍💻</span><span>Code</span></a>
+    <a href="#inbox" data-tab="todo"><span class="ico">✅</span><span>To-do</span><b class="badge hidden" id="todoBadge"></b></a>
+    <a href="#referrals" data-tab="people"><span class="ico">🤝</span><span>People</span></a>
     <a href="#more" data-tab="more"><span class="ico">☰</span><span>More</span><b class="badge hidden" id="moreBadge"></b></a>
   </nav>
 
