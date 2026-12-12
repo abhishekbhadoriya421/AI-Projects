@@ -20,8 +20,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 MODEL = os.environ.get("STOCKBOT_CLAUDE_MODEL", "sonnet")   # fast; "opus" = slower, a little sharper
 TIMEOUT = 150
-MARKET = ("09:00", "15:30")    # Mon-Fri: Claude answers every question at once (rush time)
-FALLBACK_SECS = 180            # other times: Claude steps in if the local AI hasn't answered by then
+# StockBot's working hours (the user's rule, 2026-12-08): its local AI, reports and coach run only Mon-Fri
+# 09:00-15:00; JobBot has the laptop's AI 15:00-07:00. Inside the window Claude answers first (fast) and the
+# local AI follows in the background; outside it only Claude answers (Claude is available any time).
+WORK_HOURS = ("09:00", "15:00")
+FALLBACK_SECS = 180            # if Claude fails inside the window, the local AI answers in the foreground
 
 SYSTEM = """You are Claude, the second-opinion advisor inside StockBot, a phone app for a beginner investor in India
 (age 24, buys on Groww). You answer in the app's chat. Their profile, plan, holdings and past decisions are in JOURNAL;
@@ -49,9 +52,12 @@ def find_cli():
     return found[-1] if found else None
 
 
-def rush_hour(t=None):
+def stockbot_hours(t=None):
     t = t or datetime.now()
-    return t.weekday() < 5 and MARKET[0] <= t.strftime("%H:%M") < MARKET[1]
+    return t.weekday() < 5 and WORK_HOURS[0] <= t.strftime("%H:%M") < WORK_HOURS[1]
+
+
+rush_hour = stockbot_hours
 
 
 def _journal():

@@ -75,3 +75,13 @@ nav button span { font-size:11px; } nav button.on { color:var(--accent); }
 #login { position:fixed; inset:0; background:var(--bg); padding:30px; display:flex; flex-direction:column; gap:12px; z-index:5; }
 #toast { position:fixed; left:12px; right:12px; bottom:80px; background:#2b2f38; border:1px solid var(--line); padding:10px 14px;
   border-radius:10px; z-index:9; }
+
+/* attachments */
+#attach-list { display:flex; flex-wrap:wrap; gap:6px; } #attach-list:empty { display:none; }
+.chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; background:#22252c; border:1px solid var(--line);
+  border-radius:16px; padding:3px 4px 3px 10px; font-size:13px; }
+.chip img { width:28px; height:28px; object-fit:cover; border-radius:6px; }
+.chip small { color:var(--dim); white-space:nowrap; } .chip.busy { opacity:.6; }
+.chip .x { padding:2px 8px; }
+.msg.user .files { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.msg.user .chip { padding:3px 10px; }

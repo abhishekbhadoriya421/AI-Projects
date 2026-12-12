@@ -14,6 +14,7 @@ import threading
 import time
 import traceback
 from datetime import date, timedelta
+from pathlib import Path
 from typing import List, Optional
 
 import uvicorn
@@ -21,6 +22,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+import chat_files
 import config
 import db
 import resume_link
@@ -122,8 +124,14 @@ class KeyIn(BaseModel):
     api_key: str
 
 
+class FileIn(BaseModel):
+    name: str
+    data: str                      # base64
+
+
 class ChatIn(BaseModel):
-    text: str
+    text: str = ""
+    files: List[FileIn] = []
 
 
 class QuizStartIn(BaseModel):
@@ -291,13 +299,15 @@ def plan_action(tid: int, body: PlanActionIn):
 # ---------------- chat ----------------
 COMMANDS = {"start today's lesson": "lesson", "next": "lesson", "simpler please": "lesson",
             "give me an exercise": "lesson", "explain my quiz mistakes": "quiz", "summary": "summary",
-            "continue": "lesson"}
+            "continue": "lesson", "give me a hint": "lesson", "termux steps": "lesson",
+            "explain in hinglish": "lesson"}
 
 
 class ChatJob:
     def __init__(self, user_id, topic):
         self.q, self.parts, self.user_id, self.topic = queue.Queue(), [], user_id, topic
         self.started, self.done, self.answer_id = time.time(), False, None
+        self.cancel = False
 
 
 LIVE = {"job": None}
@@ -311,8 +321,13 @@ def _busy():
 
 def _run_chat(job, t, kind, context, hist):
     meta, err = {}, None
+    gen = tutor.stream_chat(context, hist)
     try:
-        for k, v in tutor.stream_chat(context, hist):
+        for k, v in gen:
+            if job.cancel:
+                gen.close()                                 # closes the Claude/Ollama stream: stops billing/GPU
+                job.parts.append("\n\n_(stopped)_")
+                break
             if k == "text":
                 job.parts.append(v)
                 job.q.put(("d", v))
@@ -324,6 +339,8 @@ def _run_chat(job, t, kind, context, hist):
         traceback.print_exc()
         err = f"Tutor failed: {e}"
     answer = "".join(job.parts).strip()
+    if job.cancel and answer in ("", "_(stopped)_"):
+        answer, err = "", None                       # stopped before the first word: save nothing
     try:
         if answer:
             job.answer_id = db.add_message("assistant", answer, kind, t["id"], meta.get("model"),
@@ -363,25 +380,13 @@ def chat_new():
     return J({"ok": True})
 
 
-@api.post("/chat")
-def chat_post(c: ChatIn):
-    need_db()
-    text = c.text.strip()[:8000]
-    if not text:
-        raise HTTPException(400, "Empty message")
-    with LIVE_LOCK:
-        if _busy():
-            raise HTTPException(409, "The tutor is still answering your previous message.")
-        t = db.start_topic(db.current_topic())
-        kind = COMMANDS.get(text.lower().rstrip(".!"), "doubt")
-        uid = db.add_message("user", text, kind, t["id"])
-        db.log_activity(t, doubt=text if kind == "doubt" else None)
-        context, _ = build_context()
-        hist = db.history(config.settings()["history_messages"])
-        job = ChatJob(uid, t["topic"])
-        LIVE["job"] = job
-    threading.Thread(target=_run_chat, args=(job, t, kind if kind != "doubt" else "doubt", context, hist),
-                     daemon=True).start()
+def _start_chat(t, uid, kind):
+    """Start the tutor's answer in a background thread; returns the NDJSON stream for the phone."""
+    context, _ = build_context()
+    hist = db.history(config.settings()["history_messages"])
+    job = ChatJob(uid, t["topic"])
+    LIVE["job"] = job
+    threading.Thread(target=_run_chat, args=(job, t, kind, context, hist), daemon=True).start()
 
     def stream():
         yield json.dumps({"t": "start", "user_id": uid, "topic": t["topic"]}) + "\n"
@@ -401,6 +406,56 @@ def chat_post(c: ChatIn):
 
     return StreamingResponse(stream(), media_type="application/x-ndjson",
                              headers={"cache-control": "no-store", "x-accel-buffering": "no"})
+
+
+@api.post("/chat")
+def chat_post(c: ChatIn):
+    need_db()
+    text = c.text.strip()[:8000]
+    if c.files:
+        try:
+            att = chat_files.attach([(f.name, f.data) for f in c.files])
+        except chat_files.UploadError as e:
+            raise HTTPException(400, str(e))
+        text = (text or "Please look at the file I attached.") + "\n\n" + att
+    if not text:
+        raise HTTPException(400, "Empty message")
+    with LIVE_LOCK:
+        if _busy():
+            raise HTTPException(409, "The tutor is still answering your previous message.")
+        t = db.start_topic(db.current_topic())
+        kind = COMMANDS.get(text.lower().rstrip(".!"), "doubt")
+        uid = db.add_message("user", text, kind, t["id"])
+        db.log_activity(t, doubt=text if kind == "doubt" else None)
+        return _start_chat(t, uid, kind)
+
+
+@api.post("/chat/retry")
+def chat_retry():
+    """Answer the last question again: removes the tutor's last answer (and error notes after it)."""
+    need_db()
+    with LIVE_LOCK:
+        if _busy():
+            raise HTTPException(409, "The tutor is still answering.")
+        last_user = db.q1("SELECT id, kind FROM chat_messages WHERE role='user' ORDER BY id DESC LIMIT 1")
+        if not last_user:
+            raise HTTPException(400, "Nothing to retry yet.")
+        db.run("DELETE FROM chat_messages WHERE id > %s AND (role='assistant' OR "
+               "(role='note' AND content NOT LIKE 'New conversation%%'))", (last_user["id"],))
+        t = db.start_topic(db.current_topic())
+        return _start_chat(t, last_user["id"], last_user["kind"])
+
+
+@api.post("/chat/stop")
+def chat_stop():
+    j = LIVE["job"]
+    if j and not j.done:
+        j.cancel = True
+        tutor.abort()
+        if not j.parts:                              # still thinking: free the chat right away
+            j.done = True
+            j.q.put(("done", {"id": None, "stopped": True}))
+    return J({"ok": True})
 
 
 # ---------------- quizzes ----------------

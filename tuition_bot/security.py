@@ -287,4 +287,4 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 HEADERS = [(b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"no-referrer"),
            (b"x-frame-options", b"DENY"), (b"cross-origin-opener-policy", b"same-origin"),
-           (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()")]
+           (b"permissions-policy", b"camera=(), microphone=(self), geolocation=(), payment=(), usb=()")]

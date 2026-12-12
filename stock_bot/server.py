@@ -3,8 +3,9 @@
 Start:  python server.py        (or double-click start_server.bat)
 Phone:  https://<laptop>.ts.net:8600  (tailscale serve), log in with the QR code from show_login.bat.
 
-Every weekday it analyses the market before the open (08:50 IST), every 30 minutes while the market
-is open, and after the close (15:50 IST). Nothing here trades: you place orders yourself on Groww.
+It works only in its hours, Mon-Fri 09:00-15:00 IST (the laptop's AI is JobBot's the rest of the time): a
+report at 09:00, every 30 minutes after the open, a last one at 14:50; the coach at 9:10, 11:00, 13:00, 14:45.
+Outside those hours the chat is answered by Claude. Nothing here trades: you place orders yourself on Groww.
 """
 import json
 import secrets
@@ -30,6 +31,7 @@ import portfolio
 import quant
 import coach
 import chat
+import claude_fast
 import security
 import store
 import universe as U
@@ -683,7 +685,7 @@ def static(path: str):
 
 
 # ---------------- schedule ----------------
-SLOTS = [(8, 50, "pre-market"), (15, 50, "after close")]
+SLOTS = [(9, 0, "pre-market"), (14, 50, "after close")]   # inside StockBot's hours (claude_fast.WORK_HOURS)
 _done = set()
 
 
@@ -694,21 +696,25 @@ def next_run_text():
     for h, m, label in SLOTS:
         if t.weekday() < 5 and (t.hour, t.minute) < (h, m):
             return f"{h:02d}:{m:02d} ({label})"
-    return "08:50 next trading day"
+    return "09:00 next trading day"
 
 
 def scheduler():
     time.sleep(5)
-    rep = store.latest_report()
-    if not rep or time.time() - _report_age(rep) > 6 * 3600:
-        print(f"[{A.now_ist():%H:%M}] first analysis (no recent report)")
-        A.build_report()
-    c = store.latest_coach()
-    if not c or not c["created"].startswith(A.now_ist().strftime("%Y-%m-%d")):
-        coach.run()
+    if claude_fast.stockbot_hours():
+        rep = store.latest_report()
+        if not rep or time.time() - _report_age(rep) > 6 * 3600:
+            print(f"[{A.now_ist():%H:%M}] first analysis (no recent report)")
+            A.build_report()
+        c = store.latest_coach()
+        if not c or not c["created"].startswith(A.now_ist().strftime("%Y-%m-%d")):
+            coach.run()
     while True:
         try:
             t = A.now_ist()
+            if not claude_fast.stockbot_hours(t.replace(tzinfo=None)):
+                time.sleep(30)
+                continue
             day = t.strftime("%Y-%m-%d")
             run = None
             if t.weekday() < 5:

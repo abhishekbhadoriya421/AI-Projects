@@ -27,8 +27,11 @@
     <div id="chat-list" class="hidden"></div>
     <div id="msgs"></div>
     <form id="composer">
+      <div id="attach-list"></div>
       <textarea id="prompt" rows="2" placeholder="Tell Claude what to do…"></textarea>
+      <input type="file" id="file-in" multiple accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.xlsx,.xls,.xlsm,.csv" hidden>
       <div class="row">
+        <button type="button" id="btn-attach" class="ghost" title="Attach image, PDF or Excel">📎</button>
         <select id="mode" aria-label="What Claude may do">
           <option value="plan">Plan only (no changes)</option>
           <option value="edit">Edit files</option>

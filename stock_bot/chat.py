@@ -725,6 +725,8 @@ _bg = queue.Queue()
 def _bg_worker():
     while True:
         message, files, qid = _bg.get()
+        if not claude_fast.stockbot_hours():
+            continue                       # StockBot's hours ended: Claude's answer stands
         try:
             facts = gather(message, files, lambda m: None)     # the full analysis, then the local AI
             text = _local(message, facts, lambda t: None, lambda m: None)
@@ -738,11 +740,11 @@ threading.Thread(target=_bg_worker, daemon=True, name="local-ai-background").sta
 
 
 def ask(message, files):
-    """Answer a chat message. "@claude ..." → only Claude answers. Market hours (Mon-Fri 9:00-15:30) → Claude
-    answers at once and the local AI follows in the background. Other times → the local AI answers, and
-    Claude steps in if it takes longer than claude_fast.FALLBACK_SECS."""
-    to_claude = message.lower().startswith("@claude")
-    rush = claude_fast.rush_hour()
+    """Answer a chat message. Inside StockBot's hours (Mon-Fri 9:00-15:00) Claude answers at once and the local AI
+    follows in the background (or answers itself if Claude fails). "@claude ..." and anything outside those hours
+    → only Claude answers (the local AI is JobBot's then)."""
+    to_claude = message.lower().startswith("@claude") or not claude_fast.stockbot_hours()
+    rush = not to_claude
     with _lock:
         if _job["running"]:
             return False
@@ -754,7 +756,7 @@ def ask(message, files):
         meta.update(to="claude", saved=_save_for_claude(files))
     qid = store.x("INSERT INTO chat (created, role, text, meta) VALUES (?, 'user', ?, ?)",
                   (time.time(), message, json.dumps(meta)))
-    question = re.sub(r"^@claude[\s:,]*", "", message, flags=re.I) if to_claude else message
+    question = re.sub(r"^@claude[\s:,]*", "", message, flags=re.I)
 
     def work():
         p = quant.logger(_job)
@@ -769,7 +771,8 @@ def ask(message, files):
                     p("Done ✓")
                     return
                 if to_claude:
-                    raise RuntimeError("Claude couldn't answer right now: " + _job["claude"]["text"])
+                    off = "" if claude_fast.stockbot_hours() else " (StockBot's own AI works Mon-Fri 9:00-15:00)"
+                    raise RuntimeError("Claude couldn't answer right now" + off + ": " + _job["claude"]["text"])
                 p("Falling back to the local AI")
             facts = gather(question, files, p)
             _job["facts"] = facts

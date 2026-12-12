@@ -25,7 +25,7 @@ import universe as U
 
 TRADE_DAYS = 30
 MAX_LOSS_SHARE = 0.25      # one trade may lose at most 25% of the money you said you can lose
-RUN_TIMES = [(8, 55), (9, 30), (11, 30), (13, 30), (15, 25)]   # IST, weekdays: pre-market + every 2 hours
+RUN_TIMES = [(9, 10), (11, 0), (13, 0), (14, 45)]   # IST, weekdays, inside StockBot's hours (9:00-15:00)
 
 _job = {"running": False, "step": "", "error": "", "finished": 0.0, "id": 0, "log": []}
 

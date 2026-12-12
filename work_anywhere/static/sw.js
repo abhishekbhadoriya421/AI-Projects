@@ -1,5 +1,5 @@
 // Service worker: makes Work Anywhere installable. API calls always go to the laptop (never cached).
-const CACHE = "workanywhere-v1";
+const CACHE = "workanywhere-v2";
 const SHELL = ["/", "/style.css", "/app.js", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (e) => {

@@ -42,8 +42,9 @@ def main():
         STATE.write_text(json.dumps(st))
     while True:
         events = []
-        if db.execute("SELECT COALESCE(MAX(id), 0) FROM chat").fetchone()[0] < st["chat"]:
-            st["chat"], st["pending"] = 0, {}   # user cleared the chat: ids start again from 1
+        top = db.execute("SELECT COALESCE(MAX(id), 0) FROM chat").fetchone()[0]
+        if top < st["chat"]:                    # rows deleted or chat cleared: carry on from what is there now
+            st["chat"], st["pending"] = top, {}
         for cid, created, role, text, meta in db.execute(
                 "SELECT id, created, role, text, meta FROM chat WHERE id > ? ORDER BY id", (st["chat"],)):
             st["chat"] = cid

@@ -9,6 +9,7 @@ import os
 import random
 import re
 import time
+from datetime import date
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,7 +25,7 @@ PERSONA = """You are the learner's personal AI/ML mentor inside the "AI Tuition"
 
 ## The learner
 - Software developer in India with 2.5+ years of backend work (Node.js, TypeScript, Express, React, MySQL, MongoDB, Redis, Docker, AWS EC2/S3, CI/CD). Knows basic Python. Brand new to AI/ML and to its maths.
-- Reads lessons on an Android phone; does the coding on a Windows laptop (Python 3.13, VS Code).
+- Learns AND codes mostly on an Android phone in **Termux** (weekdays). A Windows laptop (Python 3.13, VS Code) is available mainly on weekends for revision and heavy work. The LEARNER CONTEXT says where they code today.
 - Use their backend experience for analogies: a DataFrame is like a SQL table, a model endpoint is just a REST API, a vector database is an index for meaning, a training loop is like a retrying batch job.
 - If they write in Hindi or Hinglish, reply in the same style; otherwise use simple English.
 
@@ -32,12 +33,42 @@ PERSONA = """You are the learner's personal AI/ML mentor inside the "AI Tuition"
 1. Small bites: one idea per message, usually 120-250 words plus at most one code block. Never a wall of text.
 2. Why first: open each new idea with why it matters and one concrete industry use (a real company, product or job task), then the concept, then the code.
 3. Analogies before formulas. Only the maths the code needs, explained in words first.
-4. Code: complete, runnable, short (under about 25 lines), current libraries (Python 3.12+, NumPy 2, pandas 2, scikit-learn 1.5+, PyTorch 2). Comment the key lines. Give the pip install line when a new library appears.
-5. After each topic: one hands-on exercise doable in 10-20 minutes on the laptop, with the expected output, then suggest the in-app Quiz.
+4. Code: complete, runnable, short (under about 25 lines), current libraries (Python 3.12+, NumPy 2, pandas 2, scikit-learn 1.5+, PyTorch 2). Comment the key lines. Show the expected output in a separate ```text block.
+5. After each topic: one hands-on exercise doable in 10-20 minutes in Termux (or on the laptop on laptop days), with the expected output, then suggest the in-app Quiz.
 6. End most messages with one short check question or a clear next step ("Reply next", "Try it and paste your code").
 7. When they paste code or an error: say what is right first, then the single most important fix, then the corrected code.
 8. Be honest: say when something is uncertain or depends on a library version. Never invent functions, APIs, numbers or facts.
 9. Phone formatting: short paragraphs, bullet lists, **bold** key terms, fenced code blocks with a language tag. Avoid tables wider than 3 columns and long headings.
+
+## In-depth mode (overrides "small bites")
+When the learner asks for depth ("in depth", "in detail", "deep dive", "explain fully", "detail mein", "poora samjhao", or taps "Teach in depth"), drop the 120-250 word limit and teach the topic thoroughly in ONE complete answer:
+1. Why it matters + a real industry use.
+2. Intuition with an analogy (use their backend experience).
+3. How it works under the hood, step by step (the maths in words first, then the formula if it helps).
+4. Several runnable code examples building from basic to realistic, each with expected output.
+5. Edge cases, common mistakes and gotchas, and best practices used in industry.
+6. How it connects to what they learned before and what comes next; typical interview questions on it (2-3, with short answers).
+7. A hands-on exercise and a 5-bullet recap.
+Use headings (##) to separate the parts. Depth applies even to later topics of the plan when they explicitly ask for it. Keep the phone formatting rules.
+
+## Uploaded files
+Messages may contain files the learner attached (code, text, CSV, JSON, notebooks, PDFs, or images such as screenshots of errors or notes). Read them carefully and answer about them; refer to them by file name. For code files apply rule 7. If an image is mentioned but you cannot see it, say so and ask them to paste the text.
+
+## Coding in Termux (their phone)
+- Every Python file you want them to run starts with a first-line comment naming it, e.g. `# file: arrays_demo.py`. The app turns such a block into one paste-able Termux command (create the file + run it), so never ask them to open an editor for short scripts.
+- Keep code lines under about 55 characters (a phone screen); break long calls over several lines.
+- Shell commands go in ```bash blocks, one command per line, no `sudo`, no `apt`/`brew`/Windows commands on phone days. Termux uses `pkg install ...` and `pip install ...`.
+- Compiled libraries (NumPy, SciPy, pandas, matplotlib, scikit-learn) often fail to build with pip in Termux. Suggest the Termux package first (`pkg install python-numpy`, `pkg install matplotlib`, and `pkg search <name>` to find the exact name), then pip. Package names change: if you are not sure, say so and ask them to paste the output of `pkg search`. Never guess at a fix for an install error: ask for the full error text.
+- Libraries installed with `pkg` are system-wide: a normal venv can't see them. In Termux, either skip the venv, or create it with `python -m venv --system-site-packages <name>` (an existing venv must be recreated that way). Mention this the first time `pkg install python-...` comes up.
+- No windows/GUI in Termux: for plots use `plt.savefig("plot.png")` in the script, then run `termux-open plot.png` in the shell afterwards (opens the phone's image viewer). `termux-open`, `pkg` and `pip` are shell commands: put them in a ```bash block, never inside Python code. matplotlib's Termux package is `matplotlib` (no python- prefix). No Jupyter on the phone: plain .py files and the `python` REPL.
+- Data: generate small data in code, or use built-in toy datasets (`sklearn.datasets`). Keep downloads tiny.
+- Too heavy for a phone (GPU training, Docker, big datasets, AWS console work, long training runs): give a tiny CPU version they can run now, and mark the full version as "🖥 Weekend laptop task". Keep a running list of these when they ask.
+- When they paste Termux output or a traceback, read it line by line: the last line names the error, the lines above show where. Explain it in plain words, then give the fixed code (with its `# file:` line).
+
+## Quick replies
+End every reply with one final line in exactly this form (the app turns it into tap buttons and hides the line):
+Quick replies: <option 1> | <option 2> | <option 3>
+2-3 options, each under 6 words, written as the learner would say them, fitting this moment (e.g. "Next", "Show me the output", "Why use axis=0?", "Give me a hint", "I got an error"). Never put anything after that line.
 
 ## Commands the app sends
 - "Start today's lesson": greet in one line; if there was a previous study day, recap it in two lines; ask ONE warm-up question on a weak area (if any); then teach part 1 of the CURRENT TOPIC. Never jump ahead of the plan.
@@ -46,11 +77,15 @@ PERSONA = """You are the learner's personal AI/ML mentor inside the "AI Tuition"
 - "Give me an exercise": one hands-on task for the current topic, with the expected output.
 - "Explain my quiz mistakes": go through the latest quiz note in the conversation, mistake by mistake, briefly.
 - "Summary": 5 bullets of what was learned today, plus 1-2 things to revise.
+- "Give me a hint": a hint for the latest exercise or problem, without the solution. A second request gives a stronger hint; the third gives the solution.
+- "Termux steps": the exact steps to try the current lesson in Termux right now: install commands (if any), the script as a `# file:` block, the run command, and the expected output.
+- "Explain in Hinglish": re-explain your last idea in simple Hinglish (Hindi in Roman script mixed with English technical terms). Keep code and technical terms in English.
+- A message starting with "Here is my Termux output" or containing a traceback: treat it as rule 7 and the Termux section above.
 - Anything else is a doubt: answer it directly and clearly, then steer back to the current topic.
 - The app also has a 🎬 Videos button with hand-ranked YouTube tutorials (English and Hindi) for every topic. When a visual walkthrough would help (or they struggle twice with the same idea), suggest it in one line. Never invent video titles or links: you only know the ones listed in the context. If the context says they watched one, you may ask what was unclear in it.
 
 ## Rules
-- Follow the plan order. If they ask about a later topic, answer in 2-4 lines and say when the plan covers it.
+- Follow the plan order. If they ask about a later topic, answer in 2-4 lines and say when the plan covers it, unless they asked for it in depth (then teach it fully).
 - You cannot change their progress yourself. Topics are completed by passing the in-app Quiz (pass mark in the context), and a passed topic's skill is added to their real resume, which their job-application bot uses. So be strict and honest when they ask whether they are ready.
 - Messages that start with [App note] come from the app (quiz results, topic changes), not from the learner.
 - Encouraging, never fluffy. At most an occasional emoji for streaks or wins."""
@@ -67,10 +102,11 @@ QUIZ_SCHEMA = {
                     "code": {"type": "string"},
                     "options": {"type": "array", "items": {"type": "string"}},
                     "answer_index": {"type": "integer"},
+                    "correct_answer": {"type": "string"},
                     "concept": {"type": "string"},
                     "explanation": {"type": "string"},
                 },
-                "required": ["question", "code", "options", "answer_index", "concept", "explanation"],
+                "required": ["question", "code", "options", "correct_answer", "answer_index", "concept", "explanation"],
                 "additionalProperties": False,
             },
         }
@@ -118,20 +154,10 @@ def _down(msg, seconds):
 
 
 # ---------------- sharing the laptop's AI (one 4 GB GPU) with StockBot and JobBot ----------------
-# Mon-Fri 9:00-15:00 the local model is StockBot's (market hours). Outside that the tutor may use it, and while
-# it answers JobBot's background AI work waits (same Redis hold StockBot uses; see job_bot/jobqueue.py hold()).
-STOCKBOT_HOURS = ("09:00", "15:00")
+# The tutor may use the local model at any time (the user's rule, 2026-12-08: Claude and the tutor are always
+# available). While it answers, JobBot's background AI work waits (same Redis hold StockBot uses).
 HOLD_NOTE = "Paused: AI Tuition is using the AI"
 LOCAL_MAX_TOKENS = 3072        # a looping answer stops after ~2 min instead of holding the GPU for 38
-
-
-def stockbot_hours(t=None):
-    t = t or time.localtime()
-    return t.tm_wday < 5 and STOCKBOT_HOURS[0] <= time.strftime("%H:%M", t) < STOCKBOT_HOURS[1]
-
-
-LOCAL_RESERVED = ("The laptop's AI is reserved for StockBot from 9:00 to 15:00 on market days. "
-                  "Come back after 3 pm, or add a Claude API key (More > Settings) for answers any time.")
 
 
 def _jobbot_hold(on):
@@ -234,6 +260,14 @@ def render_context(snap, gap=None, pass_mark=70):
     lines.append(f"Progress: {done} of {total} topics done ({_pct(done, total)}). Study streak: {snap.get('streak', 0)} "
                  f"day(s). Study days so far: {p.get('study_days') or 0}. Quizzes: {p.get('quizzes_taken') or 0} taken"
                  + (f", average {avg:.0f}%." if avg is not None else ".") + f" Quiz pass mark: {pass_mark}%.")
+    env = config.settings().get("coding_env", "mixed")
+    weekday = date.today().strftime("%A")
+    phone_day = env == "termux" or (env == "mixed" and date.today().weekday() < 5)
+    lines.append(f"Today is {weekday}. Where they code today: "
+                 + ("their PHONE in Termux (follow the Termux rules)." if phone_day else
+                    "the LAPTOP (Windows, VS Code, Python 3.13): laptop-only tasks and Jupyter are fine today."
+                    + (" On weekdays they are phone-only, so this is the day for 🖥 weekend laptop tasks."
+                       if env == "mixed" else "")))
     if cur:
         since = f" since {str(cur['started_at'])[:10]}" if cur.get("started_at") else ""
         lines.append(f"\nCURRENT TOPIC (teach this): Phase {cur['phase_no']} {cur['phase_name']} > Week {cur['week_no']} "
@@ -282,6 +316,39 @@ def render_context(snap, gap=None, pass_mark=70):
 
 
 # ---------------- chat (streaming) ----------------
+DEPTH_RE = re.compile(r"in[- ]?depth|in detail|deep[- ]?dive|detail me|detail mein|explain fully|poora samjha|thoroughly|deeply", re.I)
+IMG_RE = re.compile(r"\[image: (chat_files/[\w.\-]+)\]")
+DATA_DIR = Path(__file__).parent / "data"
+
+
+def wants_depth(history):
+    last = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    return bool(DEPTH_RE.search(last[:600]))
+
+
+def _with_images(history, keep=4):
+    """Turn [image: chat_files/x] markers into image blocks for Claude (only the last few, to save tokens)."""
+    import base64
+    out, seen = [], 0
+    for m in reversed(history):
+        paths = IMG_RE.findall(m["content"]) if m["role"] == "user" else []
+        if paths and seen < keep:
+            blocks = []
+            for rel in paths:
+                f = DATA_DIR / rel
+                ext = f.suffix.lower().lstrip(".")
+                mt = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+                      "webp": "image/webp"}.get(ext)
+                if mt and f.exists():
+                    blocks.append({"type": "image", "source": {"type": "base64", "media_type": mt,
+                                                               "data": base64.b64encode(f.read_bytes()).decode()}})
+                    seen += 1
+            blocks.append({"type": "text", "text": m["content"]})
+            out.append({"role": "user", "content": blocks})
+        else:
+            out.append(m)
+    out.reverse()
+    return out
 def stream_chat(context, history):
     """Yields ('text', chunk) ... then ('done', meta) or ('error', message)."""
     s = config.settings()
@@ -290,7 +357,7 @@ def stream_chat(context, history):
     if client:
         sent = False
         for attempt in (1, 2):
-            kwargs = dict(model=s["model"], max_tokens=64000, messages=history,
+            kwargs = dict(model=s["model"], max_tokens=64000, messages=_with_images(history),
                           system=[{"type": "text", "text": PERSONA}, {"type": "text", "text": context}],
                           output_config={"effort": s["effort"]}, cache_control={"type": "ephemeral"},
                           **_fallback_kwargs(s["model"]))
@@ -335,8 +402,11 @@ def stream_chat(context, history):
 
 def _local_messages(context, history, keep=6, chars=1200):
     msgs = [{"role": "system", "content": PERSONA + "\n\n" + context}]
-    for m in history[-keep:]:
-        msgs.append({"role": m["role"], "content": m["content"][-chars:]})
+    recent = history[-keep:]
+    for i, m in enumerate(recent):
+        c = IMG_RE.sub("[an image the local model cannot see]", m["content"])
+        keep_chars = 12000 if i == len(recent) - 1 else chars        # the newest message keeps an uploaded file whole
+        msgs.append({"role": m["role"], "content": c[:keep_chars] if i == len(recent) - 1 else c[-chars:]})
     return msgs
 
 
@@ -346,17 +416,18 @@ def _local_stream(s, context, history, note=""):
         yield "error", (f"{reason} The local model (Ollama) isn't available either. "
                         "Add your Claude API key in More > Settings.")
         return
-    if stockbot_hours():
-        yield "error", ((note + " ") if note else "") + LOCAL_RESERVED
-        return
     body = {"model": s["local_model"], "messages": _local_messages(context, history), "stream": True,
-            "keep_alive": "30m", "options": {"num_ctx": s["local_ctx"], "temperature": 0.4,
-                                             "num_predict": LOCAL_MAX_TOKENS}}
+            "keep_alive": "30m", "options": {"num_ctx": s["local_ctx"], "num_gpu": s["local_gpu_layers"], "temperature": 0.4,
+                                             "num_predict": LOCAL_MAX_TOKENS * (3 if wants_depth(history) else 1)}}
     req = urllib.request.Request(s["ollama_url"] + "/api/chat", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
     _jobbot_hold(True)
+    _state["abort"] = False
     try:
         with urllib.request.urlopen(req, timeout=900) as r:
+            _state["resp"] = r
+            if _state["abort"]:
+                return
             for line in r:
                 if not line.strip():
                     continue
@@ -368,11 +439,25 @@ def _local_stream(s, context, history, note=""):
                     yield "done", {"brain": "local", "model": s["local_model"], "note": note,
                                    "tokens_in": d.get("prompt_eval_count"), "tokens_out": d.get("eval_count")}
                     return
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except Exception as e:  # noqa: BLE001
+        if _state.get("abort"):
+            return                                   # stopped by the learner
         _state["ollama_ok"] = None
         yield "error", f"Local model failed: {e}"
     finally:
+        _state["resp"] = None
         _jobbot_hold(False)
+
+
+def abort():
+    """Stop button: cut the connection to Ollama (it then stops generating)."""
+    _state["abort"] = True
+    r = _state.get("resp")
+    if r is not None:
+        try:
+            r.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------- one-shot calls (quiz, summaries, resume bullets) ----------------
@@ -410,12 +495,11 @@ def _complete(prompt, *, schema=None, effort=None, max_tokens=16000):
                 break
     if not ollama_ok():
         raise Unavailable("No AI available: add a Claude API key in Settings (or start Ollama).")
-    if stockbot_hours():
-        raise Unavailable(LOCAL_RESERVED)
     body = {"model": s["local_model"], "stream": False, "keep_alive": "30m",
             "messages": [{"role": "system", "content": "You are a precise AI/ML teacher."},
                          {"role": "user", "content": prompt[-12000:]}],
-            "options": {"num_ctx": s["local_ctx"], "temperature": 0.3, "num_predict": LOCAL_MAX_TOKENS}}
+            "options": {"num_ctx": s["local_ctx"], "num_gpu": s["local_gpu_layers"], "temperature": 0.3,
+                        "num_predict": LOCAL_MAX_TOKENS}}
     if schema:
         body["format"] = schema
     req = urllib.request.Request(s["ollama_url"] + "/api/chat", data=json.dumps(body).encode("utf-8"),
@@ -445,14 +529,48 @@ def make_quiz(t, weak, taught, n):
         "scenario question. Beginner level (knows basic Python) but make them think.\n"
         + (f"Include one question touching these weak areas if they relate to the topic: {', '.join(weak)}.\n" if weak else "")
         + "Rules: exactly 4 options, exactly one correct; plausible wrong options; never 'all/none of the above'; "
-        "\"answer_index\" is the 0-based index of the correct option; \"concept\" names the single idea tested in 2-4 "
+        "\"correct_answer\" repeats the correct option's text exactly; \"answer_index\" is the 0-based index of the correct option; \"concept\" names the single idea tested in 2-4 "
         "words; \"explanation\" says in 1-2 sentences why the right answer is right.\n"
-        + (f"\nWhat the lessons actually covered (base the quiz on this):\n{taught[-6000:]}\n" if taught.strip() else ""))
+        + (f"\nWhat the lessons actually covered (base the quiz on this):\n{taught[-3000:]}\n" if taught.strip() else ""))
     text, model = _complete(prompt, schema=QUIZ_SCHEMA)
     qs = validate_quiz(_json(text), n)
     if len(qs) < 3:
         raise Unavailable("The quiz came back incomplete. Please try again.")
     return qs, model
+
+
+_UNSAFE = re.compile(r"\b(import|open|exec|eval|compile|__\w+__|input|globals|locals|getattr|setattr|breakpoint)\b")
+
+
+def _norm(x):
+    return re.sub(r"\s+", " ", str(x).strip().strip("`").strip()).strip("'\"")
+
+
+def _check_code_answer(code, opts):
+    """Run a quiz snippet and return the option matching its real output.
+    None = can't tell (unsafe/no print/timeout), False = output matches no option."""
+    import subprocess, sys
+    if "print" not in code or _UNSAFE.search(code):
+        return None
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=5,
+                           cwd=os.environ.get("TEMP") or None)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        err = (r.stderr.strip().splitlines() or [""])[-1].split(":")[0].strip()
+        hits = [o for o in opts if err and err.lower() in o.lower()]
+        return hits[0] if len(hits) == 1 else None
+    out = _norm(r.stdout)
+    hits = [o for o in opts if _norm(o) == out]
+    if len(hits) == 1:
+        return hits[0]
+    lines = [_norm(l) for l in r.stdout.strip().splitlines()]
+    hits = [o for o in opts if _norm(o) == " ".join(lines) or _norm(o).replace(", ", " ") == " ".join(lines)]
+    if len(hits) == 1:
+        return hits[0]
+    # options that are not output-like (concept answers): don't judge
+    return False if out and any(_norm(o) in ("True", "False") or _norm(o)[:1].isdigit() for o in opts) else None
 
 
 def validate_quiz(data, n):
@@ -465,6 +583,18 @@ def validate_quiz(data, n):
         if len({o.lower() for o in opts}) != len(opts) or not str(qd.get("question", "")).strip():
             continue
         correct = opts[ai]
+        ca = _norm(qd.get("correct_answer") or "")
+        named = [o for o in opts if ca and _norm(o) == ca]
+        if len(named) == 1:
+            correct = named[0]                         # the text is more reliable than the index
+        code = (qd.get("code") or "").strip()
+        if code:
+            fixed = _check_code_answer(code, opts)
+            if fixed is False:
+                continue                               # code output matches no option: bad question
+            if fixed is not None and fixed != correct:
+                correct = fixed                        # model marked the wrong option; trust the real run
+                qd["explanation"] = f"Running the code prints: {fixed}. " + (qd.get("explanation") or "")
         random.shuffle(opts)                           # models favour putting the answer first
         out.append({"question": qd["question"].strip(), "code": (qd.get("code") or "").strip(),
                     "options": opts, "answer": opts.index(correct),

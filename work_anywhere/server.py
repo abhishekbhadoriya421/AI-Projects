@@ -31,6 +31,8 @@ ROOT = Path(__file__).parent
 DATA = ROOT / "data"
 CHATS = DATA / "chats"
 CHATS.mkdir(parents=True, exist_ok=True)
+UPLOADS = DATA / "uploads"   # files sent from the phone (git-ignored with data/)
+UPLOADS.mkdir(parents=True, exist_ok=True)
 if sys.stdout is None:  # started with pythonw (no console): log to a file instead
     sys.stdout = sys.stderr = open(DATA / "server.log", "a", encoding="utf-8", buffering=1)
 CONFIG = ROOT / "config.json"
@@ -337,7 +339,7 @@ class Runner:
                     "seconds": int(time.time() - self.started)}
         return None
 
-    def start(self, chat, prompt, mode, model):
+    def start(self, chat, prompt, mode, model, extra="", files=()):
         exe = find_claude()
         if not exe:
             raise HTTPException(500, "Claude Code was not found on the laptop. Set claude_path in config.json.")
@@ -346,18 +348,19 @@ class Runner:
                 raise HTTPException(409, "Claude is still working on another task. Wait or press Stop.")
             cwd = safe_path(chat.meta["project"])
             args = [exe, "-p", "--output-format", "stream-json", "--verbose",
-                    "--append-system-prompt", PHONE_NOTE, *MODES.get(mode, MODES["edit"])]
+                    "--append-system-prompt", PHONE_NOTE, "--add-dir", str(UPLOADS),
+                    *MODES.get(mode, MODES["edit"])]
             if chat.meta.get("session_id"):
                 args += ["--resume", chat.meta["session_id"]]
             if model or CFG.get("model"):
                 args += ["--model", model or CFG["model"]]
-            chat.add({"kind": "user", "text": prompt, "mode": mode})
+            chat.add({"kind": "user", "text": prompt, "mode": mode, "files": list(files)})
             env = dict(os.environ, CLAUDE_CODE_ENTRYPOINT="work-anywhere")
             self.proc = subprocess.Popen(
                 args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.chat, self.started = chat, time.time()
-            self.proc.stdin.write(prompt.encode("utf-8"))
+            self.proc.stdin.write((prompt + extra).encode("utf-8"))
             self.proc.stdin.close()
             chat.meta["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
             chat.meta["status"] = "working"
@@ -433,7 +436,83 @@ class Runner:
 RUNNER = Runner()
 
 
+# ---------------- uploads (image / PDF / Excel from the phone) ----------------
+MAX_UPLOAD = 25 * 1024 * 1024
+UPLOAD_KINDS = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".gif": "image",
+                ".pdf": "pdf", ".xlsx": "excel", ".xlsm": "excel", ".xls": "excel", ".csv": "csv"}
+
+
+def _safe_name(name):
+    keep = "".join(c if c.isalnum() or c in "._- " else "_" for c in Path(name or "file").name).strip(" .")
+    return (keep or "file")[:80]
+
+
+def _excel_to_csv(path):
+    """Claude can't read .xlsx directly, so save every sheet as CSV next to it (works in Plan mode too)."""
+    import pandas as pd
+    out = []
+    sheets = pd.read_excel(path, sheet_name=None)
+    for name, df in sheets.items():
+        csv = path.with_name(f"{path.stem}__{_safe_name(str(name))}.csv")
+        df.to_csv(csv, index=False)
+        out.append({"sheet": str(name), "rows": int(len(df)), "cols": int(len(df.columns)), "csv": str(csv)})
+    return out
+
+
+@app.post("/api/upload", dependencies=[Depends(auth)])
+async def upload(request: Request, name: str):
+    safe = _safe_name(name)
+    kind = UPLOAD_KINDS.get(Path(safe).suffix.lower())
+    if not kind:
+        raise HTTPException(400, "Only images (PNG/JPG/WEBP/GIF), PDF and Excel/CSV files can be uploaded.")
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "The file is empty.")
+    if len(body) > MAX_UPLOAD:
+        raise HTTPException(413, "File is bigger than 25 MB.")
+    uid = uuid.uuid4().hex[:10]
+    folder = UPLOADS / uid
+    folder.mkdir(parents=True)
+    path = folder / safe
+    path.write_bytes(body)
+    info = {"id": uid, "name": safe, "kind": kind, "size": len(body), "path": str(path)}
+    if kind == "excel":
+        try:
+            info["sheets"] = _excel_to_csv(path)
+        except Exception as e:
+            info["sheets"] = []
+            info["warning"] = f"Couldn't read the spreadsheet: {e}"
+    (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+    return {k: v for k, v in info.items() if k != "path"}
+
+
+def attachment_note(ids):
+    """Turn uploaded file ids into a short note telling Claude where the files are."""
+    lines, names = [], []
+    for uid in ids[:10]:
+        if not uid.isalnum():
+            continue
+        f = UPLOADS / uid / "info.json"
+        if not f.exists():
+            continue
+        info = json.loads(f.read_text(encoding="utf-8"))
+        names.append(info["name"])
+        if info["kind"] == "excel":
+            sheets = info.get("sheets") or []
+            desc = "; ".join(f'sheet "{s["sheet"]}" ({s["rows"]} rows x {s["cols"]} cols) as CSV: {s["csv"]}'
+                             for s in sheets) or info.get("warning", "could not be converted")
+            lines.append(f"- Excel file {info['path']} (read the CSV copies, not the .xlsx: {desc})")
+        else:
+            lines.append(f"- {info['kind'].upper()} file: {info['path']}")
+    if not lines:
+        return "", []
+    note = ("\n\nThe user attached these files from their phone. Open them with the Read tool "
+            "(it shows images and PDFs; spreadsheets are given as CSV):\n" + "\n".join(lines))
+    return note, names
+
+
 class Ask(BaseModel):
+    attachments: list[str] = []   # ids returned by /api/upload
     prompt: str
     chat: str | None = None       # continue this conversation; empty = new one
     project: str = ""             # folder inside the workspace ("" = the whole workspace)
@@ -456,7 +535,9 @@ def chats():
 @app.post("/api/ask", dependencies=[Depends(auth)])
 def ask(a: Ask):
     if not a.prompt.strip():
-        raise HTTPException(400, "Type what you want Claude to do.")
+        if not a.attachments:
+            raise HTTPException(400, "Type what you want Claude to do.")
+        a.prompt = "Look at the attached file(s) and tell me what's in them."
     if a.chat:
         chat = get_chat(a.chat)
     else:
@@ -465,7 +546,8 @@ def ask(a: Ask):
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         chat = Chat({"id": uuid.uuid4().hex[:12], "title": a.prompt.strip().splitlines()[0][:70],
                      "project": a.project, "created": now, "updated": now, "session_id": None, "status": "new"})
-    RUNNER.start(chat, a.prompt.strip(), a.mode, a.model)
+    note, names = attachment_note(a.attachments)
+    RUNNER.start(chat, a.prompt.strip(), a.mode, a.model, extra=note, files=names)
     return {"chat": chat.meta["id"]}
 
 

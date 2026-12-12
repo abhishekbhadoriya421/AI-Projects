@@ -42,8 +42,64 @@ function inline(s) {
   return s.replace(/\u0000(\d+)\u0000/g, (m, i) => `<code>${codes[+i]}</code>`);
 }
 const inlineMd = s => inline(esc(s));
+// ---------------- code: highlighting, copy, Termux ----------------
+const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case".split(" "));
+const PY_BI = new Set("print len range int str float bool list dict set tuple open enumerate zip sum min max abs sorted type isinstance input map filter round any all super self".split(" "));
+function highlight(code, lang) {
+  lang = (lang || "").toLowerCase();
+  const py = /^(py|python|python3|pycon)$/.test(lang), sh = /^(bash|sh|shell|console|termux|zsh)$/.test(lang);
+  if (!py && !sh) return esc(code);
+  const re = py
+    ? /(#[^\n]*)|("{3}[\s\S]*?"{3}|'{3}[\s\S]*?'{3}|[rRfFbBuU]{0,2}"(?:\\.|[^"\\\n])*"|[rRfFbBuU]{0,2}'(?:\\.|[^'\\\n])*')|\b(\d+(?:\.\d+)?(?:e-?\d+)?)\b|\b([A-Za-z_]\w*)\b/g
+    : /((?:^|\s)#[^\n]*)|("(?:\\.|[^"\\])*"|'[^']*')|(^[ \t]*(?:\$ )?[\w.\/-]+)|(\s--?[\w-]+)/gm;
+  let out = "", last = 0, m;
+  while ((m = re.exec(code))) {
+    if (m[0] === "") { re.lastIndex++; continue; }
+    out += esc(code.slice(last, m.index));
+    const tok = esc(m[0]);
+    let cls = "";
+    if (m[1]) cls = "c"; else if (m[2]) cls = "s"; else if (m[3]) cls = py ? "n" : "k";
+    else if (m[4]) {
+      if (!py) cls = "o";
+      else if (PY_KW.has(m[4])) cls = "k";
+      else if (PY_BI.has(m[4])) cls = "b";
+      else if (code[m.index + m[0].length] === "(") cls = "f";
+    }
+    out += cls ? `<span class="hl-${cls}">${tok}</span>` : tok;
+    last = m.index + m[0].length;
+  }
+  return out + esc(code.slice(last));
+}
+function isPy(lang) { return /^(py|python|python3)$/i.test(lang || ""); }
+function termuxCommand(code) {
+  const m = code.match(/^\s*#\s*(?:file|filename|save as|save it as)\s*:?\s*([\w.\/-]+\.py)\b/i);
+  const name = m ? m[1] : "lesson.py";
+  return { name, cmd: `cat > ${name} << 'PYEOF'\n${code.replace(/\s+$/, "")}\nPYEOF\npython ${name}` };
+}
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; }
+  catch {
+    const ta = document.createElement("textarea"); ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.append(ta); ta.select();
+    let ok = false; try { ok = document.execCommand("copy"); } catch { ok = false; }
+    ta.remove(); return ok;
+  }
+}
 function codeBlock(code, lang) {
-  return `<div class="code"><div class="code-h"><span>${esc(lang || "code")}</span><button type="button" class="copy">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
+  const tm = isPy(lang) ? `<button type="button" class="termux" title="Copy a Termux command that creates this file and runs it">▶ Termux</button>` : "";
+  return `<div class="code" data-lang="${esc(lang || "")}"><div class="code-h"><span>${esc(lang || "code")}</span><span class="code-b">${tm}<button type="button" class="copy">Copy</button></span></div><pre><code>${highlight(code, lang)}</code></pre></div>`;
+}
+// The tutor ends answers with "Quick replies: a | b | c"; the app shows them as buttons.
+const QUICK = /\n[ \t>*_]*quick[ -]?repl(?:y|ies)[ \t*_]*:[ \t*_]*([^\n]*)\s*$/i;
+function splitQuick(text) {
+  const t = String(text || "");
+  const m = ("\n" + t).match(QUICK);
+  if (!m) return { body: t, quick: [] };
+  const quick = m[1].split("|").map(x => x.replace(/[*_`"]/g, "").trim()).filter(x => x && x.length <= 60).slice(0, 4);
+  return { body: ("\n" + t).slice(0, m.index).replace(/^\n/, "").trimEnd(), quick };
+}
+function streamingBody(text) {    // hide a half-written "Quick replies" line while the answer streams in
+  return splitQuick(text).body.replace(/\n[ \t>*_]*q(?:u(?:i(?:c(?:k[^\n]*)?)?)?)?$/i, "");
 }
 const LIST = /^\s*([-*•]|\d+[.)])\s+/;
 function md(src) {
@@ -217,11 +273,21 @@ function noteClass(m) {
   if (m.kind === "quiz") return "quiz";
   return /fail|error|can't|cannot|isn't available|rejected|too low|not reachable/i.test(m.content) ? "error" : "";
 }
-function msgEl(m) {
-  if (m.role === "user") return el(`<div class="msg user">${esc(m.content)}</div>`);
+function userEl(text) {
+  text = text.replace(/\[image: chat_files\/[\w.\-]+\]/g, "🖼 (image sent)");
+  return el(`<div class="msg user">${text.includes("```") ? md(text) : esc(text)}</div>`);
+}
+function msgEl(m, isLast) {
+  if (m.role === "user") return userEl(m.content);
   if (m.role === "note") return el(`<div class="msg note ${noteClass(m)}">${esc(m.content)}</div>`);
-  const d = el('<div class="msg assistant"></div>');
-  d.innerHTML = md(m.content) + (m.model ? `<div class="meta">${esc(modelName(m.model))}</div>` : "");
+  const { body, quick } = splitQuick(m.content);
+  const d = el(`<div class="msg assistant" data-id="${m.id}"></div>`);
+  d.innerHTML = md(body) + `<div class="acts">${m.model ? `<span class="meta">${esc(modelName(m.model))}</span>` : "<span></span>"}
+      <span><button type="button" data-mact="copy" aria-label="Copy answer">📋</button><button type="button" data-mact="listen" aria-label="Read aloud">🔊</button>${isLast ? '<button type="button" data-mact="retry" aria-label="Answer again">↻</button>' : ""}</span></div>`;
+  if (isLast && quick.length) {
+    const q = el(`<div class="quick">${quick.map(x => `<button type="button" class="chip" data-cmd="${esc(x)}">${esc(x)}</button>`).join("")}</div>`);
+    const wrap = document.createElement("div"); wrap.className = "msg-wrap"; wrap.append(d, q); return wrap;
+  }
   return d;
 }
 function welcomeCard() {
@@ -242,7 +308,10 @@ function renderMsgs() {
   const n = new Date();
   const today = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
   const hasToday = S.msgs.some(m => String(m.created_at).slice(0, 10) === today && m.role === "user");
-  for (const m of S.msgs) box.append(msgEl(m));
+  const lastIdx = S.msgs.length - 1;
+  S.msgs.forEach((m, i) => box.append(msgEl(m, i === lastIdx && m.role === "assistant")));
+  if (lastIdx >= 0 && S.msgs[lastIdx].role === "user" && !S.busy)
+    box.append(el('<div class="quick"><button type="button" class="chip" data-action="retry">↻ Answer again</button></div>'));
   if (!hasToday) box.append(welcomeCard());
   scrollBottom(true);
 }
@@ -253,10 +322,18 @@ async function loadChat() {
   renderMsgs();
   if (d.busy && !S.busy) followLive();
 }
+const SEND_ICON = '<svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>';
+const STOP_ICON = '<svg viewBox="0 0 24 24" width="20" height="20"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>';
 function setBusy(b) {
   S.busy = b;
-  $("#sendBtn").disabled = b;
-  $$("#chips .chip").forEach(c => { c.disabled = b; });
+  const btn = $("#sendBtn");
+  btn.classList.toggle("stop", b);
+  btn.innerHTML = b ? STOP_ICON : SEND_ICON;
+  btn.setAttribute("aria-label", b ? "Stop the answer" : "Send");
+  $$("#chips .chip, .quick .chip").forEach(c => { c.disabled = b; });
+}
+async function stopAnswer() {
+  try { await api("/chat/stop", { body: {} }); toast("Stopping…"); } catch (e) { toast(e.message); }
 }
 async function followLive() {
   setBusy(true);
@@ -266,7 +343,7 @@ async function followLive() {
     try { d = await api("/chat/live"); } catch { await sleep(3000); continue; }
     if (!d.busy) break;
     if (!bub) { bub = el('<div class="msg assistant"></div>'); $("#msgs").append(bub); }
-    bub.innerHTML = md(d.text) || TYPING;
+    bub.innerHTML = md(streamingBody(d.text)) || TYPING;
     scrollBottom();
     await sleep(1500);
   }
@@ -274,21 +351,60 @@ async function followLive() {
   setBusy(false);
   await loadChat();
 }
+// ---- file attachments (sent with the next message) ----
+S.files = [];
+function renderAttach() {
+  const box = $("#attachList");
+  box.hidden = !S.files.length;
+  box.innerHTML = S.files.map((f, i) => `<span class="attach-chip">📎 ${esc(f.name)} <button type="button" data-rm="${i}" aria-label="Remove">✕</button></span>`).join("");
+}
+$("#attachBtn").addEventListener("click", () => $("#fileInput").click());
+$("#fileInput").addEventListener("change", async e => {
+  for (const f of e.target.files) {
+    if (S.files.length >= 5) { toast("Up to 5 files per message"); break; }
+    if (f.size > 10 * 1024 * 1024) { toast(`${f.name} is over 10 MB`); continue; }
+    const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+    S.files.push({ name: f.name, data });
+  }
+  e.target.value = "";
+  renderAttach();
+});
+$("#attachList").addEventListener("click", e => {
+  const b = e.target.closest("[data-rm]");
+  if (b) { S.files.splice(+b.dataset.rm, 1); renderAttach(); }
+});
+
 async function send(text) {
   text = (text || "").trim();
-  if (!text) return;
+  const files = S.files;
+  if (!text && !files.length) return;
   if (S.busy) { toast("The tutor is still answering…"); return; }
+  speechSynthesis && speechSynthesis.cancel();
+  S.files = []; renderAttach();
+  const shown = (text || "Please look at the file I attached.") + files.map(f => "\n📎 " + f.name).join("");
+  return streamAnswer("/api/chat", { text, files }, shown);
+}
+async function retryLast() {
+  if (S.busy) { toast("The tutor is still answering…"); return; }
+  let i = S.msgs.length - 1;
+  while (i >= 0 && S.msgs[i].role !== "user") i--;
+  if (i < 0) return;
+  S.msgs = S.msgs.slice(0, i + 1);
+  renderMsgs();
+  return streamAnswer("/api/chat/retry", {}, null);
+}
+async function streamAnswer(path, payload, userText) {
   setBusy(true);
   const box = $("#msgs");
-  $$(".welcome", box).forEach(w => w.remove());
-  box.append(el(`<div class="msg user">${esc(text)}</div>`));
+  $$(".welcome, .quick", box).forEach(w => w.remove());
+  if (userText) box.append(userEl(userText));
   const bub = el(`<div class="msg assistant">${TYPING}</div>`);
   box.append(bub);
   scrollBottom(true);
   let answer = "", painting = false, finished = false, failed = false;
-  const paint = () => { painting = false; bub.innerHTML = md(answer) || TYPING; scrollBottom(); };
+  const paint = () => { painting = false; bub.innerHTML = md(streamingBody(answer)) || TYPING; scrollBottom(); };
   try {
-    const r = await fetch("/api/chat", { method: "POST", headers: { Authorization: "Bearer " + S.token, "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    const r = await fetch(path, { method: "POST", headers: { Authorization: "Bearer " + S.token, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     if (!r.ok) {
       let d = {}; try { d = await r.json(); } catch { /* not json */ }
       if (r.status === 401) showLogin("That access key was not accepted.");
@@ -329,8 +445,9 @@ input.addEventListener("keydown", e => {
 });
 $("#composer").addEventListener("submit", e => {
   e.preventDefault();
+  if (S.busy) { stopAnswer(); return; }
   const t = input.value;
-  if (!t.trim() || S.busy) return;
+  if ((!t.trim() && !S.files.length) || S.busy) return;
   input.value = ""; input.style.height = "auto";
   send(t);
 });
@@ -341,14 +458,105 @@ document.addEventListener("click", e => {
   if (a && !a.disabled) {
     if (a.dataset.action === "quiz") startQuiz();
     if (a.dataset.action === "newchat") newChat();
+    if (a.dataset.action === "paste") pasteOutput();
+    if (a.dataset.action === "retry") retryLast();
     if (a.dataset.action === "videos") openVideos(a.dataset.topic ? +a.dataset.topic : null);
   }
   const cp = e.target.closest(".copy");
   if (cp) {
     const code = cp.closest(".code").querySelector("code").textContent;
-    navigator.clipboard.writeText(code).then(() => { cp.textContent = "Copied"; setTimeout(() => { cp.textContent = "Copy"; }, 1500); });
+    copyText(code).then(ok => { cp.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { cp.textContent = "Copy"; }, 1500); });
+    return;
+  }
+  const tm = e.target.closest(".termux");
+  if (tm) {
+    const { name, cmd } = termuxCommand(tm.closest(".code").querySelector("code").textContent);
+    copyText(cmd).then(ok => toast(ok ? `Copied. Paste it in Termux: it saves ${name} and runs it.` : "Couldn't copy", 4500));
+    return;
+  }
+  const ma = e.target.closest("[data-mact]");
+  if (ma) {
+    const id = +ma.closest("[data-id]").dataset.id;
+    const m = S.msgs.find(x => x.id === id);
+    if (!m) return;
+    if (ma.dataset.mact === "copy") copyText(splitQuick(m.content).body).then(ok => toast(ok ? "Answer copied" : "Couldn't copy"));
+    if (ma.dataset.mact === "listen") speak(splitQuick(m.content).body, ma);
+    if (ma.dataset.mact === "retry") retryLast();
   }
 });
+
+// ---------------- paste Termux output ----------------
+async function pasteOutput() {
+  if (S.view !== "learn") show("learn");
+  let clip = "";
+  try { clip = (await navigator.clipboard.readText()) || ""; } catch { clip = ""; }
+  clip = clip.replace(/\s+$/, "");
+  const head = "Here is my Termux output:\n```\n", tail = "\n```\n";
+  const before = input.value.trim() ? input.value.trim() + "\n\n" : "";
+  input.value = before + head + clip + tail;
+  input.dispatchEvent(new Event("input"));
+  input.focus();
+  const caret = clip ? input.value.length : (before + head).length;
+  input.setSelectionRange(caret, caret);
+  toast(clip ? "Pasted from your clipboard. Add a question if you like, then send." : "Long-press between the ``` lines and paste what Termux printed.", 4000);
+}
+
+// ---------------- read aloud ----------------
+function speakable(text) {
+  return text.replace(/```[\s\S]*?```/g, " (code block) ").replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_#>|]/g, " ").replace(/\s+/g, " ").trim();
+}
+function speak(text, btn) {
+  if (!("speechSynthesis" in window)) { toast("Read-aloud isn't supported in this browser"); return; }
+  if (speechSynthesis.speaking) { speechSynthesis.cancel(); return; }
+  const t = speakable(text);
+  const lang = /[\u0900-\u097F]/.test(t) ? "hi-IN" : "en-IN";
+  const voice = speechSynthesis.getVoices().find(v => v.lang.replace("_", "-") === lang) || speechSynthesis.getVoices().find(v => v.lang.startsWith(lang.slice(0, 2)));
+  const parts = t.match(/[^.!?]+[.!?]*\s*/g) || [t];
+  let chunk = "";
+  const chunks = [];
+  for (const p of parts) { if ((chunk + p).length > 220 && chunk) { chunks.push(chunk); chunk = ""; } chunk += p; }
+  if (chunk) chunks.push(chunk);
+  chunks.forEach((c, i) => {
+    const u = new SpeechSynthesisUtterance(c);
+    u.lang = lang; if (voice) u.voice = voice; u.rate = 1.0;
+    if (btn && i === 0) u.onstart = () => { btn.textContent = "⏹"; };
+    if (btn && i === chunks.length - 1) u.onend = u.onerror = () => { btn.textContent = "🔊"; };
+    speechSynthesis.speak(u);
+  });
+}
+
+// ---------------- voice input ----------------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+if (SR) {
+  const mic = $("#micBtn");
+  mic.hidden = false;
+  mic.addEventListener("click", () => {
+    if (rec) { rec.stop(); return; }
+    const lang = localStorage.getItem("tt_mic_lang") || "en-IN";
+    rec = new SR();
+    rec.lang = lang; rec.interimResults = true; rec.continuous = false;
+    const base = input.value.trim() ? input.value.trim() + " " : "";
+    rec.onresult = ev => {
+      let txt = "";
+      for (const r of ev.results) txt += r[0].transcript;
+      input.value = base + txt;
+      input.dispatchEvent(new Event("input"));
+    };
+    rec.onerror = ev => { if (ev.error === "not-allowed") toast("Allow the microphone for this app in Chrome's site settings"); };
+    rec.onend = () => { rec = null; mic.classList.remove("on"); input.focus(); };
+    rec.start();
+    mic.classList.add("on");
+    if (!localStorage.getItem("tt_mic_tip")) { localStorage.setItem("tt_mic_tip", "1"); toast("Listening… Long-press 🎤 to switch English ⇄ Hindi.", 4000); }
+  });
+  mic.addEventListener("contextmenu", e => {
+    e.preventDefault();
+    const next = (localStorage.getItem("tt_mic_lang") || "en-IN") === "en-IN" ? "hi-IN" : "en-IN";
+    localStorage.setItem("tt_mic_lang", next);
+    toast(next === "hi-IN" ? "Voice input: Hindi (हिंदी)" : "Voice input: English (India)");
+  });
+}
 async function newChat() {
   try { await api("/chat/new", { body: {} }); await loadChat(); toast("New conversation started"); } catch (e) { toast(e.message); }
 }
@@ -721,6 +929,7 @@ async function renderMore() {
            <button class="btn primary" type="submit">Save key</button>
            <p class="small muted" style="margin:0">Create one at platform.claude.com → API keys (a Console account with credits; separate from a claude.ai plan). It's stored encrypted with your Windows login.</p></form>`}
       <label style="margin-top:12px">Model<select id="setModel">${Object.entries(d.models).map(([k, n]) => `<option value="${k}" ${k === s.model ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>
+      <label style="margin-top:10px">Where I code<select id="setEnv">${[["mixed", "Phone (Termux) on weekdays, laptop on weekends"], ["termux", "Always on my phone (Termux)"], ["laptop", "Always on my laptop"]].map(([k, n]) => `<option value="${k}" ${k === (s.coding_env || "mixed") ? "selected" : ""}>${n}</option>`).join("")}</select></label>
       <label style="margin-top:10px">Thinking effort</label>
       <div class="seg" id="setEffort">${d.efforts.map(x => `<button type="button" data-v="${x}" class="${x === s.effort ? "on" : ""}">${x}</button>`).join("")}</div>
     </div>
@@ -748,6 +957,7 @@ async function saveSetting(key, value) {
 }
 $("#more").addEventListener("change", e => {
   if (e.target.id === "setModel") saveSetting("model", e.target.value);
+  if (e.target.id === "setEnv") saveSetting("coding_env", e.target.value);
   if (e.target.id === "setPass") saveSetting("pass_mark", +e.target.value);
   if (e.target.id === "setQn") saveSetting("quiz_questions", +e.target.value);
   if (e.target.id === "setAuto") saveSetting("auto_resume", e.target.checked);

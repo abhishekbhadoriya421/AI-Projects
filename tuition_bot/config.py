@@ -19,6 +19,7 @@ MODELS = {   # what the Settings screen offers; Opus is the default tutor
 }
 EFFORTS = ("low", "medium", "high")
 THEMES = ("light", "dark", "auto")
+CODING_ENVS = ("mixed", "termux", "laptop")   # mixed = Termux on weekdays, laptop on weekends
 
 DEFAULTS = {
     "model": "claude-opus-5-5",
@@ -26,17 +27,19 @@ DEFAULTS = {
     "local_model": "qwen3:4b-instruct",   # used only while no Claude key works (same model JobBot keeps loaded)
     "local_ctx": 6144,                    # must match JobBot's context size or Ollama reloads the model
     "ollama_url": "http://127.0.0.1:11434",
+    "local_gpu_layers": 99,               # whole model on the 4 GB GPU: ~38 tok/s vs ~7 when Ollama splits it with the CPU
     "pass_mark": 70,                      # % needed to pass a quiz (and earn the resume skill)
     "quiz_questions": 5,
     "auto_resume": True,                  # add skills to the resume after a passed quiz
     "jobbot_url": "http://127.0.0.1:8000",
     "jobbot_dir": "../job_bot",
     "theme": "light",
+    "coding_env": "mixed",
     "history_messages": 24,               # chat messages sent to the tutor with each question
     "allow_wifi": False,
     "allow_internet": False,
 }
-EDITABLE = {"model", "effort", "pass_mark", "quiz_questions", "auto_resume", "theme", "history_messages"}
+EDITABLE = {"model", "effort", "pass_mark", "quiz_questions", "auto_resume", "theme", "history_messages", "coding_env"}
 
 _lock = threading.Lock()
 
@@ -66,6 +69,8 @@ def save_settings(changes):
             raise ValueError(f"Effort must be one of {', '.join(EFFORTS)}")
         if k == "theme" and v not in THEMES:
             raise ValueError("Theme must be light, dark or auto")
+        if k == "coding_env" and v not in CODING_ENVS:
+            raise ValueError("coding_env must be mixed, termux or laptop")
         if k == "pass_mark":
             v = max(40, min(100, int(v)))
         if k == "quiz_questions":

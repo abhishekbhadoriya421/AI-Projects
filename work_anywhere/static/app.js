@@ -118,7 +118,10 @@ function addEvent(ev) {
     return;
   }
   const d = document.createElement("div");
-  if (ev.kind === "user") { d.className = "msg user"; d.textContent = ev.text; }
+  if (ev.kind === "user") {
+    d.className = "msg user"; d.textContent = ev.text;
+    if (ev.files && ev.files.length) d.insertAdjacentHTML("beforeend", `<div class="files">${ev.files.map((f) => `<span class="chip">${fileIcon(f)} ${esc(f)}</span>`).join("")}</div>`);
+  }
   else if (ev.kind === "text") { d.className = "msg text"; d.innerHTML = md(ev.text); }
   else if (ev.kind === "tool") {
     d.className = "tool"; d.dataset.id = ev.id || "";
@@ -153,11 +156,12 @@ function setWorking(on) {
 
 $("#composer").onsubmit = async (e) => {
   e.preventDefault();
-  const prompt = $("#prompt").value.trim(); if (!prompt) return;
+  const prompt = $("#prompt").value.trim(); if (!prompt && !attachments.length) return;
   $("#btn-send").disabled = true;
   try {
-    const j = await api("/api/ask", { method: "POST", body: JSON.stringify({ prompt, chat: state.chat, project: state.project, mode: $("#mode").value }) });
-    $("#prompt").value = "";
+    if (attachments.some((a) => !a.id)) throw new Error("Wait until the files finish uploading.");
+    const j = await api("/api/ask", { method: "POST", body: JSON.stringify({ prompt, chat: state.chat, project: state.project, mode: $("#mode").value, attachments: attachments.map((a) => a.id) }) });
+    $("#prompt").value = ""; attachments = []; renderAttachments();
     if (j.chat !== state.chat) { state.chat = j.chat; localStorage.chat = j.chat; state.seen = 0; $("#msgs").innerHTML = ""; }
     await pull();
   } catch (err) { toast(err.message); }
@@ -165,6 +169,34 @@ $("#composer").onsubmit = async (e) => {
 };
 $("#btn-stop").onclick = async () => { if (confirm("Stop Claude now?")) { await api("/api/stop", { method: "POST" }).catch((e) => toast(e.message)); setTimeout(() => pull().catch(() => {}), 1000); } };
 $("#prompt").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; });
+
+// ---------- attachments (image / PDF / Excel) ----------
+let attachments = [];   // {name, size, id?, error?, url?}
+const fileIcon = (n) => /\.(png|jpe?g|webp|gif)$/i.test(n) ? "🖼" : /\.pdf$/i.test(n) ? "📕" : "📊";
+$("#btn-attach").onclick = () => $("#file-in").click();
+$("#file-in").onchange = async (e) => {
+  const files = [...e.target.files]; e.target.value = "";
+  for (const f of files) {
+    if (f.size > 25 * 1024 * 1024) { toast(`${f.name} is bigger than 25 MB`); continue; }
+    const a = { name: f.name, size: f.size, url: f.type.startsWith("image/") ? URL.createObjectURL(f) : null };
+    attachments.push(a); renderAttachments();
+    try {
+      const r = await fetch("/api/upload?name=" + encodeURIComponent(f.name), { method: "POST", body: f, headers: { "x-token": localStorage.token || "" } });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.detail || `Upload failed (${r.status})`);
+      a.id = j.id; a.info = j;
+      if (j.warning) toast(j.warning);
+    } catch (err) { toast(`${f.name}: ${err.message}`); attachments = attachments.filter((x) => x !== a); }
+    renderAttachments();
+  }
+};
+function renderAttachments() {
+  $("#attach-list").innerHTML = attachments.map((a, i) => `<span class="chip${a.id ? "" : " busy"}">
+    ${a.url ? `<img src="${a.url}" alt="">` : fileIcon(a.name)} <span class="ellipsis">${esc(a.name)}</span>
+    <small>${a.id ? (a.info && a.info.sheets ? a.info.sheets.length + " sheet(s)" : size(a.size)) : "uploading…"}</small>
+    <button type="button" class="ghost x" data-i="${i}">✕</button></span>`).join("");
+}
+$("#attach-list").onclick = (e) => { const x = e.target.closest(".x"); if (x) { attachments.splice(+x.dataset.i, 1); renderAttachments(); } };
 
 // ---------- files ----------
 async function loadTree(path) {

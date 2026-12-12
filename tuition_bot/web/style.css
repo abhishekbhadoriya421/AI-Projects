@@ -219,3 +219,32 @@ details summary { cursor: pointer; color: var(--accent); font-weight: 600; }
 .resume-md { font-size: 14px; } .resume-md h1 { font-size: 20px; margin: 4px 0; } .resume-md h2, .resume-md h4 { font-size: 15px; margin: 12px 0 4px; }
 .resume-md ul { padding-left: 20px; margin: 4px 0; }
 @media (min-width: 700px) { .view { padding-left: calc(50% - 330px); padding-right: calc(50% - 330px); } .msgs { padding-left: calc(50% - 340px); padding-right: calc(50% - 340px); } }
+
+/* ---------- chat extras ---------- */
+.code-b { display: flex; gap: 6px; }
+.code-h .termux { border: 0; background: var(--accent); color: var(--accent-text); border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.hl-c { color: #8b949e; font-style: italic; } .hl-s { color: #0a7f3f; } .hl-n { color: #b35900; }
+.hl-k { color: #a626a4; font-weight: 600; } .hl-b { color: #0b63c5; } .hl-f { color: #0b63c5; } .hl-o { color: #b35900; }
+[data-theme="dark"] .hl-s { color: #7ee2a8; } [data-theme="dark"] .hl-n, [data-theme="dark"] .hl-o { color: #ffb86b; }
+[data-theme="dark"] .hl-k { color: #ff8bd6; } [data-theme="dark"] .hl-b, [data-theme="dark"] .hl-f { color: #79c0ff; }
+.msg .acts { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; gap: 8px; }
+.msg .acts .meta { margin: 0; }
+.msg .acts button { border: 0; background: none; font-size: 15px; padding: 2px 6px; cursor: pointer; opacity: .65; }
+.msg .acts button:hover { opacity: 1; }
+.msg-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%; }
+.msg-wrap .msg { max-width: 100%; }
+.quick { display: flex; flex-wrap: wrap; gap: 6px; padding-left: 2px; }
+.quick .chip { border-color: var(--accent); color: var(--accent); white-space: normal; text-align: left; }
+.msg.user .code { margin: 6px 0; text-align: left; }
+.msg.user .code pre { max-height: 220px; }
+#micBtn { flex: none; width: 42px; height: 42px; border-radius: 50%; border: 1px solid var(--line); background: var(--card); color: var(--muted); display: grid; place-items: center; cursor: pointer; }
+#micBtn.on { background: var(--bad); border-color: var(--bad); color: #fff; animation: pulse 1.2s infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 6px var(--bad-soft); } }
+#sendBtn.stop { background: var(--bad); }
+
+/* chat file attachments */
+.composer .attach-btn { background: transparent; color: var(--muted, #888); width: 38px; }
+.attach-list { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px 0; background: var(--bg); }
+.attach-list[hidden] { display: none; }
+.attach-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 8px; border-radius: 14px; font-size: 13px; background: var(--card, rgba(127,127,127,.12)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-chip button { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 2px; }

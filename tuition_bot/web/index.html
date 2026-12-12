@@ -25,16 +25,30 @@
     <div class="chips" id="chips">
       <button type="button" data-cmd="Start today's lesson" class="chip primary">▶ Today's lesson</button>
       <button type="button" data-cmd="Next" class="chip">Next</button>
-      <button type="button" data-cmd="Simpler please" class="chip">Simpler please</button>
+      <button type="button" data-action="paste" class="chip">📋 Paste output</button>
+      <button type="button" data-cmd="Teach the current topic in depth" class="chip">📚 In depth</button>
+      <button type="button" data-cmd="Give me a hint" class="chip">💡 Hint</button>
+      <button type="button" data-cmd="Termux steps" class="chip">📱 Termux steps</button>
       <button type="button" data-cmd="Give me an exercise" class="chip">Exercise</button>
+      <button type="button" data-cmd="Simpler please" class="chip">Simpler please</button>
+      <button type="button" data-cmd="Explain in Hinglish" class="chip">Hinglish</button>
       <button type="button" data-action="videos" class="chip">🎬 Videos</button>
       <button type="button" data-action="quiz" class="chip quiz">📝 Quiz</button>
       <button type="button" data-cmd="Explain my quiz mistakes" class="chip">Explain mistakes</button>
       <button type="button" data-cmd="Summary" class="chip">Summary</button>
       <button type="button" data-action="newchat" class="chip ghost">New chat</button>
     </div>
+    <div id="attachList" class="attach-list" hidden></div>
     <form class="composer" id="composer" autocomplete="off">
+      <input type="file" id="fileInput" multiple hidden
+             accept=".py,.txt,.md,.csv,.json,.ipynb,.js,.ts,.sql,.html,.css,.yaml,.yml,.log,.sh,.pdf,image/*">
+      <button type="button" id="attachBtn" class="attach-btn" aria-label="Attach a file">
+        <svg viewBox="0 0 24 24" width="21" height="21"><path fill="currentColor" d="M16.5 6.5v10a4.5 4.5 0 0 1-9 0V5a3 3 0 0 1 6 0v10.5a1.5 1.5 0 0 1-3 0V6.5H9v9a3 3 0 0 0 6 0V5a4.5 4.5 0 0 0-9 0v11.5a6 6 0 0 0 12 0v-10z"/></svg>
+      </button>
       <textarea id="input" rows="1" placeholder="Ask a doubt, paste code or an error…" enterkeyhint="send"></textarea>
+      <button type="button" id="micBtn" aria-label="Speak your question" hidden>
+        <svg viewBox="0 0 24 24" width="21" height="21"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>
+      </button>
       <button type="submit" id="sendBtn" aria-label="Send">
         <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>
       </button>

@@ -25,6 +25,18 @@ topic in small parts (**Next**, **Simpler please**, **Exercise**). Ask any doubt
 When the topic is covered, tap **📝 Quiz**. Pass (70%+) → topic done, next topic starts, and if the topic carries a
 🎓 skill it is added to your resume.
 
+**Chat tools (made for coding in Termux on the phone):**
+- **▶ Termux** on every Python code block copies one command; paste it in Termux and it saves the file
+  (named by the code's `# file:` line) and runs it. **Copy** copies just the code.
+- **📋 Paste output**: copy what Termux printed (long-press → Copy), tap the chip, add a question, send.
+- **💡 Hint** (twice = stronger hint, three times = solution), **📱 Termux steps** (install + file + run + expected
+  output for the current lesson), **Hinglish** (re-explains in Hinglish).
+- After each answer: tap-able **quick replies**, **📋** copy, **🔊** read aloud, **↻** answer again.
+- While it answers, the send button becomes **■ Stop**. **🎤** voice input (long-press for Hindi).
+- More → Tutor → **Where I code**: phone on weekdays + laptop on weekends (default), always phone, or always laptop.
+  On phone days the tutor uses `pkg install`, `savefig` + `termux-open` for plots, short lines, and marks heavy
+  work as "🖥 Weekend laptop task".
+
 **🎬 Videos** (Learn chip, Progress card, or any topic in Plan): hand-ranked YouTube tutorials for the topic, in
 **English** and **हिंदी Hindi**. They play inside the app (or tap YouTube ↗ to open the YouTube app). Tap **Mark ✓**
 when done: it counts as study time and the tutor knows you watched it ("💬 Ask a doubt about it" pre-fills the chat).
