@@ -20,6 +20,8 @@ loops, etc.) show progress live instead of all at the end.
 import builtins
 import code as _code_mod
 import ctypes
+import json
+import runpy
 import io
 import linecache
 import os
@@ -158,6 +160,156 @@ def _purge_user_modules(roots):
         f = getattr(mod, "__file__", None) or ""
         if f and any(os.path.abspath(f).startswith(r) for r in roots):
             sys.modules.pop(name, None)
+
+
+# --------------------------------------------------------------------------
+# Debugger (breakpoints, step over / into / out, variables, watch)
+# --------------------------------------------------------------------------
+class _StopDebugging(BaseException):
+    pass
+
+
+def _short_repr(v, limit=300):
+    try:
+        r = repr(v)
+    except Exception as e:  # pragma: no cover
+        r = "<repr failed: %s>" % e
+    return r if len(r) <= limit else r[:limit] + "…"
+
+
+def _type_name(v):
+    t = type(v)
+    name = t.__name__
+    try:
+        if hasattr(v, "shape"):
+            return "%s %s" % (name, tuple(v.shape))
+        if isinstance(v, (list, tuple, dict, set, str)):
+            return "%s[%d]" % (name, len(v))
+    except Exception:
+        pass
+    return name
+
+
+def _variables(frame):
+    import types
+    out = []
+    items = list(frame.f_locals.items())
+    if frame.f_code.co_name == "<module>":
+        scope = "global"
+    else:
+        scope = "local"
+    for k, v in items:
+        if k.startswith("__") or isinstance(v, (types.ModuleType, types.FunctionType, type)) and scope == "global":
+            continue
+        out.append({"name": k, "type": _type_name(v), "value": _short_repr(v), "scope": scope})
+    return out[:200]
+
+
+class _Debugger:
+    """sys.settrace-based debugger. `ctl` is a Kotlin DebugController:
+        ctl.paused(file, line, vars_json, stack_json) -> command (blocks)
+        ctl.evalResult(text)
+    Commands: continue, over, into, out, stop, eval:<expression>."""
+
+    def __init__(self, ctl, breakpoints, roots):
+        self.ctl = ctl
+        self.bps = {}
+        for b in breakpoints or []:
+            f, _, ln = str(b).rpartition(":")
+            self.bps.setdefault(os.path.abspath(f), set()).add(int(ln))
+        self.roots = [os.path.abspath(r) + os.sep for r in roots if r]
+        self.mode = "continue"
+        self.base_depth = 0
+        self.target_depth = 0
+
+    def _mine(self, filename):
+        if not filename or filename.startswith("<"):
+            return False
+        f = os.path.abspath(filename)
+        return any(f.startswith(r) for r in self.roots) or f in self.bps
+
+    def _depth(self, frame):
+        d = 0
+        while frame is not None:
+            d += 1
+            frame = frame.f_back
+        return d
+
+    def trace(self, frame, event, arg):
+        if event != "call":
+            return None
+        if not self._mine(frame.f_code.co_filename):
+            return None  # never trace library code: keeps numpy/pandas fast
+        return self.local
+
+    def local(self, frame, event, arg):
+        if event == "line":
+            f = os.path.abspath(frame.f_code.co_filename)
+            hit = frame.f_lineno in self.bps.get(f, ())
+            d = self._depth(frame)
+            stop = (hit or self.mode == "into"
+                    or (self.mode == "over" and d <= self.target_depth)
+                    or (self.mode == "out" and d < self.target_depth))
+            if stop:
+                self.pause(frame, d)
+        return self.local
+
+    def request_pause(self):
+        self.mode = "into"
+
+    def pause(self, frame, depth):
+        stack = []
+        fr = frame
+        while fr is not None:
+            if self._mine(fr.f_code.co_filename):
+                stack.append({"file": os.path.abspath(fr.f_code.co_filename), "line": fr.f_lineno,
+                              "func": fr.f_code.co_name})
+            fr = fr.f_back
+        variables = _variables(frame)
+        if frame.f_code.co_name != "<module>":
+            g = [v for v in _variables_globals(frame)]
+            variables += g
+        while True:
+            cmd = self.ctl.paused(os.path.abspath(frame.f_code.co_filename), frame.f_lineno,
+                                  json.dumps(variables), json.dumps(stack))
+            cmd = str(cmd) if cmd is not None else "stop"
+            if cmd.startswith("eval:"):
+                expr = cmd[5:]
+                try:
+                    try:
+                        res = _short_repr(eval(expr, frame.f_globals, frame.f_locals), 2000)
+                    except SyntaxError:
+                        exec(expr, frame.f_globals, frame.f_locals)
+                        res = "(done)"
+                except BaseException as e:
+                    res = "%s: %s" % (type(e).__name__, e)
+                self.ctl.evalResult(res)
+                variables = _variables(frame)
+                continue
+            break
+        if cmd == "stop":
+            raise _StopDebugging()
+        self.mode = cmd if cmd in ("over", "into", "out") else "continue"
+        self.target_depth = depth
+
+
+def _variables_globals(frame):
+    import types
+    out = []
+    for k, v in list(frame.f_globals.items()):
+        if k.startswith("__") or isinstance(v, (types.ModuleType, types.FunctionType, type)):
+            continue
+        out.append({"name": k, "type": _type_name(v), "value": _short_repr(v), "scope": "global"})
+    return out[:100]
+
+
+_debugger = None
+
+
+def _breakpointhook(*args, **kwargs):
+    """breakpoint() in your code pauses the debugger (when debugging)."""
+    if _debugger is not None:
+        _debugger.request_pause()
 
 
 # --------------------------------------------------------------------------
@@ -308,7 +460,8 @@ def _error_line_from_tb(tb, filename=SCRIPT_NAME):
     return line
 
 
-def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None, root=None):
+def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None, root=None,
+             module=None, debug=None, breakpoints=None):
     """Execute `code` as if it were a fresh `python <filename>` run.
 
     cwd      -> working directory (the script's own folder); also sys.path[0]
@@ -317,6 +470,9 @@ def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None,
     argv     -> list of extra command-line arguments (sys.argv[1:])
     reader   -> live terminal input, else `stdin_text` is used for input()
     root     -> workspace root, also put on sys.path
+    module   -> run this module instead of `code` (python -m module)
+    debug    -> Kotlin DebugController: run under the debugger
+    breakpoints -> list of "abs_path:line"
 
     Returns a dict:
         ok         -> bool, False if an uncaught exception happened
@@ -324,7 +480,7 @@ def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None,
         images     -> list[bytes], PNG plots produced during the run
         elapsed    -> float seconds
     """
-    global _run_thread_id
+    global _run_thread_id, _debugger
     filename = str(filename) if filename else SCRIPT_NAME
     with _lock:  # one script at a time
         _images.clear()
@@ -363,10 +519,22 @@ def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None,
                 _patch_matplotlib()
             _configure_pandas()
 
-            compiled = compile(code, filename, "exec")
-            namespace = {"__name__": "__main__", "__file__": filename,
-                         "__builtins__": builtins}
-            exec(compiled, namespace)
+            if debug is not None:
+                _debugger = _Debugger(debug, list(breakpoints or []), [cwd, root])
+                sys.breakpointhook = _breakpointhook
+                threading.settrace(None)
+                sys.settrace(_debugger.trace)
+            if module:
+                sys.argv = [str(module)] + sys.argv[1:]
+                runpy.run_module(str(module), run_name="__main__", alter_sys=True)
+            else:
+                compiled = compile(code, filename, "exec")
+                namespace = {"__name__": "__main__", "__file__": filename,
+                             "__builtins__": builtins}
+                exec(compiled, namespace)
+        except _StopDebugging:
+            ok = False
+            err.write("\n■ Debugging stopped\n")
         except SystemExit as e:
             if e.code not in (None, 0):
                 err.write("SystemExit: %s\n" % (e.code,))
@@ -386,6 +554,9 @@ def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None,
             error_line = _error_line_from_tb(tb, filename)
             traceback.print_exception(type(e), e, tb, file=err)
         finally:
+            sys.settrace(None)
+            _debugger = None
+            sys.breakpointhook = sys.__breakpointhook__
             _run_thread_id = None
             try:
                 _flush_leftover_figures()
@@ -466,6 +637,62 @@ def repl_push(line, sink, cwd=None, reader=None):
             except OSError:
                 pass
         return bool(more)
+
+
+def repl_exec(code, sink, cwd=None, reader=None):
+    """Run a block of code (a selection) in the console's namespace, like
+    VS Code's "Run Selection in Python Terminal". Shows the last expression's value."""
+    global _repl, _run_thread_id
+    with _lock:
+        if _repl is None:
+            _repl = _code_mod.InteractiveConsole({"__name__": "__console__"})
+        _images.clear()
+        out = _SinkStream(sink, False)
+        err = _SinkStream(sink, True)
+        old_out, old_err, old_in = sys.stdout, sys.stderr, sys.stdin
+        old_input = builtins.input
+        old_cwd = os.getcwd()
+        stdin = _ReaderStream(reader, True) if reader is not None else io.StringIO("")
+        sys.stdout, sys.stderr, sys.stdin = out, err, stdin
+        builtins.input = _make_input(out, stdin, reader is not None)
+        _run_thread_id = threading.get_ident()
+        try:
+            if cwd:
+                os.chdir(str(cwd))
+                if str(cwd) not in sys.path:
+                    sys.path.insert(0, str(cwd))
+            if "matplotlib" in str(code) or "matplotlib" in sys.modules:
+                _patch_matplotlib()
+            import ast as _ast
+            src = str(code)
+            tree = _ast.parse(src, "<selection>", "exec")
+            last = None
+            if tree.body and isinstance(tree.body[-1], _ast.Expr):
+                last = _ast.Expression(tree.body.pop().value)
+            ns = _repl.locals
+            exec(compile(tree, "<selection>", "exec"), ns)
+            if last is not None:
+                v = eval(compile(last, "<selection>", "eval"), ns)
+                if v is not None:
+                    out.write(repr(v) + "\n")
+            _flush_leftover_figures()
+        except KeyboardInterrupt:
+            err.write("\nKeyboardInterrupt\n")
+        except SystemExit:
+            pass
+        except BaseException as e:
+            tb = e.__traceback__.tb_next if e.__traceback__ else None
+            traceback.print_exception(type(e), e, tb, file=err)
+        finally:
+            _run_thread_id = None
+            out.flush()
+            err.flush()
+            sys.stdout, sys.stderr, sys.stdin = old_out, old_err, old_in
+            builtins.input = old_input
+            try:
+                os.chdir(old_cwd)
+            except OSError:
+                pass
 
 
 def repl_images():

@@ -28,6 +28,13 @@ interface InputSource {
     fun readLine(): String?
 }
 
+/** Called from Python's debugger (on the script thread) when it stops at a line. */
+interface DebugController {
+    /** Blocks until the user picks: continue, over, into, out, stop or "eval:<expr>". */
+    fun paused(file: String, line: Int, varsJson: String, stackJson: String): String
+    fun evalResult(text: String)
+}
+
 /** What to run: a script file with its folder as working directory. */
 data class RunRequest(
     val code: String,
@@ -37,7 +44,25 @@ data class RunRequest(
     val argv: List<String> = emptyList(),
     val stdinText: String = "",
     val reader: InputSource? = null,
+    val module: String? = null,    // python -m <module>
+    val debug: DebugController? = null,
+    val breakpoints: List<String> = emptyList(), // "abs_path:line"
 )
+
+/** A place in the code (definition, reference). [path] is absolute; "" for built-ins. */
+data class CodeLocation(
+    val path: String, val line: Int, val col: Int,
+    val name: String, val type: String, val text: String, val doc: String?,
+)
+
+/** One lint result, like VS Code's Problems panel. */
+data class Problem(
+    val line: Int, val col: Int, val end: Int,
+    val isError: Boolean, val message: String, val code: String,
+)
+
+/** Outline entry (class / function / top-level variable). */
+data class CodeSymbol(val name: String, val type: String, val line: Int, val col: Int, val depth: Int)
 
 data class RunResult(
     val ok: Boolean,
@@ -47,7 +72,7 @@ data class RunResult(
     val crash: String? = null,
 )
 
-data class Suggestion(val name: String, val insert: String, val type: String)
+data class Suggestion(val name: String, val insert: String, val type: String, val detail: String = "")
 
 data class Completion(
     val items: List<Suggestion>,
@@ -85,6 +110,7 @@ class PythonEngine private constructor(private val appContext: Context) {
 
     @Volatile private var runner: PyObject? = null
     @Volatile private var completer: PyObject? = null
+    @Volatile private var lang: PyObject? = null
 
     /** jedi is not thread-safe: all completion calls go through one thread. */
     private val completionDispatcher = Executors.newSingleThreadExecutor { r ->
@@ -100,6 +126,7 @@ class PythonEngine private constructor(private val appContext: Context) {
             if (!Python.isStarted()) Python.start(AndroidPlatform(appContext))
             val py = Python.getInstance()
             completer = py.getModule("completer")
+            lang = py.getModule("langserver")
             runner = py.getModule("runner")
         }
     }
@@ -139,6 +166,7 @@ class PythonEngine private constructor(private val appContext: Context) {
         val res = r.callAttr(
             "run_code", req.code, req.stdinText, req.workDir, sink,
             req.filePath, req.argv.toTypedArray(), req.reader, req.root,
+            req.module, req.debug, req.breakpoints.toTypedArray(),
         )
         val images = res.callAttr("get", "images").asList()
             .map { it.toJava(ByteArray::class.java) }
@@ -171,6 +199,19 @@ class PythonEngine private constructor(private val appContext: Context) {
             }
         }
 
+    /** Runs a selection in the console namespace (VS Code: Run Selection in Terminal). */
+    suspend fun replExec(code: String, cwd: String, sink: OutputSink, reader: InputSource?): List<ByteArray>? =
+        onPythonThread<List<ByteArray>> {
+            val r = runner ?: return@onPythonThread emptyList()
+            try {
+                r.callAttr("repl_exec", code, sink, cwd, reader)
+                r.callAttr("repl_images").asList().map { it.toJava(ByteArray::class.java) }
+            } catch (e: Exception) {
+                sink.write("$e\n", true)
+                emptyList()
+            }
+        }
+
     fun replReset() {
         runCatching { runner?.callAttr("repl_reset") }
     }
@@ -185,16 +226,23 @@ class PythonEngine private constructor(private val appContext: Context) {
         runCatching { runner?.callAttr("stop")?.toBoolean() == true }.getOrDefault(false)
     }
 
-    suspend fun complete(code: String, line: Int, column: Int): Completion =
+    /** Runs [block] with the langserver module on the jedi thread; null if unavailable or it failed. */
+    suspend fun <T> langCall(block: (PyObject) -> T): T? = withContext(completionDispatcher) {
+        val l = lang ?: return@withContext null
+        try { block(l) } catch (e: Exception) { null }
+    }
+
+    suspend fun complete(code: String, line: Int, column: Int, path: String? = null, root: String? = null): Completion =
         withContext(completionDispatcher) {
             val c = completer ?: return@withContext Completion.EMPTY
             try {
-                val r = c.callAttr("complete", code, line, column)
+                val r = c.callAttr("complete", code, line, column, path, root)
                 val items = r.callAttr("get", "items").asList().map { d ->
                     Suggestion(
                         name = d.callAttr("get", "name").toString(),
                         insert = d.callAttr("get", "insert").toString(),
                         type = d.callAttr("get", "type").toString(),
+                        detail = d.callAttr("get", "detail")?.toString() ?: "",
                     )
                 }
                 Completion(
@@ -207,6 +255,59 @@ class PythonEngine private constructor(private val appContext: Context) {
             }
         }
 }
+
+// ============================================================================
+// Language features (langserver.py), all on the single jedi thread
+// ============================================================================
+private fun PyObject.str(key: String): String = callAttr("get", key)?.toString() ?: ""
+private fun PyObject.int(key: String): Int = callAttr("get", key)?.toInt() ?: 0
+
+private fun toLocation(d: PyObject) = CodeLocation(
+    path = d.str("path"), line = d.int("line"), col = d.int("col"),
+    name = d.str("name"), type = d.str("type"), text = d.str("text"),
+    doc = d.callAttr("get", "doc")?.toString(),
+)
+
+suspend fun PythonEngine.doc(code: String, line: Int, col: Int, path: String, root: String): String? =
+    langCall { it.callAttr("doc", code, line, col, path, root)?.toString() }
+
+suspend fun PythonEngine.completionDoc(code: String, line: Int, col: Int, path: String, root: String, name: String): String? =
+    langCall { it.callAttr("completion_doc", code, line, col, path, root, name)?.toString() }
+
+suspend fun PythonEngine.goto(code: String, line: Int, col: Int, path: String, root: String): List<CodeLocation> =
+    langCall { l -> l.callAttr("goto", code, line, col, path, root).asList().map(::toLocation) } ?: emptyList()
+
+suspend fun PythonEngine.references(code: String, line: Int, col: Int, path: String, root: String): List<CodeLocation> =
+    langCall { l -> l.callAttr("references", code, line, col, path, root).asList().map(::toLocation) } ?: emptyList()
+
+/** Returns (absolute path -> new text) or an error message. */
+suspend fun PythonEngine.rename(
+    code: String, line: Int, col: Int, path: String, root: String, newName: String,
+): Pair<Map<String, String>, String?> =
+    langCall { l ->
+        val r = l.callAttr("rename", code, line, col, path, root, newName)
+        val err = r.callAttr("get", "error")?.toString()
+        val files = r.callAttr("get", "files")?.asMap()
+            ?.map { (k, v) -> k.toString() to v.toString() }?.toMap() ?: emptyMap()
+        files to err
+    } ?: (emptyMap<String, String>() to "Python isn't ready")
+
+suspend fun PythonEngine.outline(code: String, path: String, root: String): List<CodeSymbol> =
+    langCall { l ->
+        l.callAttr("outline", code, path, root).asList().map { d ->
+            CodeSymbol(d.str("name"), d.str("type"), d.int("line"), d.int("col"), d.int("depth"))
+        }
+    } ?: emptyList()
+
+suspend fun PythonEngine.diagnostics(code: String, path: String): List<Problem> =
+    langCall { l ->
+        l.callAttr("diagnostics", code, path).asList().map { d ->
+            Problem(d.int("line"), d.int("col"), d.int("end"), d.str("severity") == "error", d.str("message"), d.str("code"))
+        }
+    } ?: emptyList()
+
+suspend fun PythonEngine.formatCode(code: String): String? =
+    langCall { it.callAttr("format_code", code)?.toString() }
 
 /**
  * Collects streamed stdout/stderr from the Python thread. The UI polls

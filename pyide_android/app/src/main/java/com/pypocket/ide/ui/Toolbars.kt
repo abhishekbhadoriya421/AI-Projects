@@ -1,7 +1,9 @@
 package com.pypocket.ide.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,7 +36,7 @@ import com.pypocket.ide.Suggestion
 
 /** (label shown on the key, action passed to the ViewModel) */
 private val SYMBOL_KEYS = listOf(
-    "⇥" to "TAB", ":" to ":", "(" to "(", ")" to ")", "[" to "[", "]" to "]",
+    "⚡" to "ACTIONS", "ⓘ" to "DOCS", "⇥" to "TAB", ":" to ":", "(" to "(", ")" to ")", "[" to "[", "]" to "]",
     "{" to "{", "}" to "}", "=" to "=", "\"" to "\"", "'" to "'", "#" to "#", "_" to "_",
     "←" to "LEFT", "→" to "RIGHT", "⇤" to "DEDENT",
     "." to ".", "," to ",", "+" to "+", "-" to "-", "*" to "*", "/" to "/",
@@ -85,6 +87,7 @@ private fun typeColor(type: String): Color = when (type) {
     "keyword" -> IdeColors.keyword
     "param" -> IdeColors.number
     "instance", "statement" -> IdeColors.builtin
+    "snippet" -> IdeColors.decorator
     else -> IdeColors.text
 }
 
@@ -96,6 +99,7 @@ private fun typeBadge(type: String): String = when (type) {
     "param" -> "="
     "instance", "statement" -> "v"
     "path" -> "/"
+    "snippet" -> "⌘"
     else -> "·"
 }
 
@@ -103,11 +107,13 @@ private fun typeBadge(type: String): String = when (type) {
  * Code suggestions strip (above the symbol bar): the call signature of the
  * function being called, then tappable completions from jedi.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SuggestionBar(
     completion: Completion,
     onPick: (Suggestion) -> Unit,
     modifier: Modifier = Modifier,
+    onLongPress: (Suggestion) -> Unit = {},
 ) {
     if (completion.items.isEmpty() && completion.signature == null) return
     val scroll = rememberScrollState()
@@ -137,7 +143,7 @@ fun SuggestionBar(
                             .height(34.dp)
                             .clip(RoundedCornerShape(17.dp))
                             .background(IdeColors.surfaceHigh)
-                            .clickable { onPick(item) }
+                            .combinedClickable(onClick = { onPick(item) }, onLongClick = { onLongPress(item) })
                             .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -154,6 +160,14 @@ fun SuggestionBar(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 14.sp,
                         )
+                        if (item.detail.isNotEmpty()) {
+                            Text(
+                                "  " + item.detail,
+                                color = IdeColors.dim,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

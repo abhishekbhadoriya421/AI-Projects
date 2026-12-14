@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -12,7 +13,22 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.style.TextDecoration
+import com.pypocket.ide.ui.IdeColors
+import com.pypocket.ide.ui.Mark
+import org.json.JSONArray
+import java.io.File
+import java.util.concurrent.LinkedBlockingQueue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
@@ -31,6 +47,18 @@ private class DocState(
     var value: TextFieldValue,
     val undo: ArrayDeque<TextFieldValue> = ArrayDeque(),
     val redo: ArrayDeque<TextFieldValue> = ArrayDeque(),
+)
+
+/** A variable shown in the Debug tab. */
+data class DebugVar(val name: String, val type: String, val value: String, val scope: String)
+
+/** One frame of the call stack (absolute path). */
+data class StackFrame(val file: String, val line: Int, val func: String)
+
+/** Where the debugger is stopped. [rel] is null for files outside the workspace. */
+data class DebugPause(
+    val file: String, val rel: String?, val line: Int,
+    val vars: List<DebugVar>, val stack: List<StackFrame>,
 )
 
 class IdeViewModel(app: Application) : AndroidViewModel(app) {
@@ -54,6 +82,50 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var suggestionsEnabled by mutableStateOf(prefs.getBoolean("suggestions", true))
         private set
+    var autoClose by mutableStateOf(prefs.getBoolean("auto_close", true))
+        private set
+    var lintEnabled by mutableStateOf(prefs.getBoolean("lint", true))
+        private set
+    var formatOnSave by mutableStateOf(prefs.getBoolean("format_on_save", false))
+        private set
+
+    // ---- Problems (live lint) -------------------------------------------------
+    val problems = mutableStateListOf<Problem>()
+    var problemsFile by mutableStateOf("")
+        private set
+    private var lintJob: Job? = null
+
+    // ---- Popups driven by the VM ------------------------------------------------
+    /** (title, text) shown in the documentation sheet. */
+    var docPopup by mutableStateOf<Pair<String, String>?>(null)
+    /** (title, places) shown as a clickable list: references, definitions, search hits. */
+    var locationResults by mutableStateOf<Pair<String, List<CodeLocation>>?>(null)
+    /** Command palette open with this initial text (">" commands, "@" symbols, ":" line, "%" search). */
+    var palette by mutableStateOf<String?>(null)
+    /** Rename Symbol dialog open with this current name. */
+    var renameRequest by mutableStateOf<String?>(null)
+    /** Incremented to ask the screen to open the explorer drawer (Ctrl+B). */
+    var explorerRequests by mutableIntStateOf(0)
+
+    // ---- Find / replace ------------------------------------------------------
+    var findOpen by mutableStateOf(false)
+    var replaceOpen by mutableStateOf(false)
+    var findQuery by mutableStateOf("")
+    var replaceText by mutableStateOf("")
+    var findCase by mutableStateOf(false)
+    var findRegex by mutableStateOf(false)
+    var findWord by mutableStateOf(false)
+
+    // ---- Breakpoints + debugger ----------------------------------------------
+    /** Workspace-relative path -> breakpoint lines. */
+    var breakpoints by mutableStateOf<Map<String, Set<Int>>>(emptyMap())
+        private set
+    var debugging by mutableStateOf(false)
+        private set
+    var paused by mutableStateOf<DebugPause?>(null)
+        private set
+    val debugLog = mutableStateListOf<String>()
+    private val debugCommands = LinkedBlockingQueue<String>()
 
     /** Editor tabs, like VS Code's open editors. */
     val openTabs = mutableStateListOf<String>()
@@ -105,6 +177,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     private var completionJob: Job? = null
 
     init {
+        breakpoints = loadBreakpoints()
         ws.installStarters()
         if (prefs.getBoolean("shared_workspace", false) && !ws.canUseShared()) {
             message = "All-files access was removed, using app storage"
@@ -135,6 +208,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 engine.start()
                 pythonReady = true
+                scheduleLint(0)
                 status = "Loading numpy, pandas, matplotlib, scikit-learn…"
                 val ready = engine.warmup()
                 if (!running) status = ready
@@ -158,7 +232,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     // Editing
     // =========================================================================
     fun onEditorChange(incoming: TextFieldValue) {
-        val processed = if (isPython) EditorLogic.process(editor, incoming) else incoming
+        val processed = if (isPython) EditorLogic.process(editor, incoming, autoClose) else incoming
         applyEdit(processed)
     }
 
@@ -172,6 +246,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
             errorLine = null
         }
         editor = newValue
+        if (textChanged) scheduleLint()
         when {
             textChanged -> scheduleCompletion()
             cursorMoved -> {
@@ -182,6 +257,10 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun insertSymbol(symbol: String) {
+        when (symbol) {
+            "ACTIONS" -> { palette = ">"; return }
+            "DOCS" -> { showDocs(); return }
+        }
         val v = when (symbol) {
             "TAB" -> EditorLogic.insert(editor, EditorLogic.INDENT)
             "DEDENT" -> EditorLogic.dedent(editor)
@@ -193,8 +272,21 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pickSuggestion(s: Suggestion) {
+        if (s.type == "snippet") {
+            applyEdit(EditorLogic.applySnippet(editor, s.insert))
+            completion = Completion.EMPTY
+            return
+        }
         val addParen = s.type == "function" || s.type == "class"
-        applyEdit(EditorLogic.applySuggestion(editor, s.insert, addParen))
+        val v = EditorLogic.applySuggestion(editor, s.insert, addParen)
+        // With auto-close on, "print(" becomes "print(|)".
+        val needClose = addParen && autoClose && v.text.getOrNull(v.selection.start - 1) == '(' &&
+            v.text.getOrNull(v.selection.start) != ')'
+        val closed = if (needClose) {
+            val t = v.text.substring(0, v.selection.start) + ")" + v.text.substring(v.selection.start)
+            TextFieldValue(t, TextRange(v.selection.start))
+        } else v
+        applyEdit(closed)
     }
 
     fun toggleSuggestions() {
@@ -204,21 +296,25 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         message = if (suggestionsEnabled) "Code suggestions on" else "Code suggestions off"
     }
 
-    private fun scheduleCompletion() {
+    /** Ctrl+Space: show suggestions now. */
+    fun triggerSuggest() = scheduleCompletion(force = true)
+
+    private fun scheduleCompletion(force: Boolean = false) {
         completionJob?.cancel()
         val snapshot = editor
         val sel = snapshot.selection
         val prev = if (sel.collapsed && sel.start > 0) snapshot.text[sel.start - 1] else null
-        val worthAsking = prev != null &&
-            (prev.isLetterOrDigit() || prev == '_' || prev == '.' || prev == '(' || prev == ',')
-        if (!suggestionsEnabled || !pythonReady || !worthAsking || !isPython) {
+        val worthAsking = force || (prev != null &&
+            (prev.isLetterOrDigit() || prev == '_' || prev == '.' || prev == '(' || prev == ','))
+        if ((!suggestionsEnabled && !force) || !pythonReady || !worthAsking || !isPython) {
             completion = Completion.EMPTY
             return
         }
         completionJob = viewModelScope.launch {
-            delay(180) // debounce: only ask once the user pauses typing
+            delay(if (force) 0L else 180L) // debounce: only ask once the user pauses typing
             val (line, col) = EditorLogic.lineAndColumn(snapshot)
-            val result = engine.complete(snapshot.text, line, col)
+            val path = runCatching { ws.resolve(currentFile).absolutePath }.getOrNull()
+            val result = engine.complete(snapshot.text, line, col, path, ws.root.absolutePath)
             if (editor.text == snapshot.text && editor.selection == snapshot.selection) {
                 completion = result
             }
@@ -247,6 +343,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         d.redo.addLast(editor)
         editor = prev
         dirty = true
+        scheduleLint()
         lastSnapshotAt = 0
         completion = Completion.EMPTY
         updateUndoFlags()
@@ -258,6 +355,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         d.undo.addLast(editor)
         editor = next
         dirty = true
+        scheduleLint()
         lastSnapshotAt = 0
         completion = Completion.EMPTY
         updateUndoFlags()
@@ -285,7 +383,16 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     // =========================================================================
     fun runOrStop() = if (running) stop() else run()
 
-    private fun run() {
+    /** F5: start debugging, or continue when paused. */
+    fun debugOrContinue() {
+        when {
+            paused != null -> debugStep("continue")
+            running -> message = "Already running"
+            else -> run(debug = true)
+        }
+    }
+
+    private fun run(debug: Boolean = false) {
         if (!pythonReady) {
             message = "Python is still starting, try again in a moment"
             return
@@ -305,9 +412,13 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         errorLine = null
         completion = Completion.EMPTY
         running = true
-        selectedTab = 1
+        debugging = debug
+        paused = null
+        debugCommands.clear()
+        if (debug) debugLog.clear()
+        selectedTab = if (debug) 4 else 1
         val name = Workspace.nameOf(currentFile)
-        status = "Running $name…"
+        status = if (debug) "Debugging $name…" else "Running $name…"
         val file = ws.resolve(currentFile)
         errorFile = currentFile
         val req = RunRequest(
@@ -316,7 +427,15 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
             workDir = (file.parentFile ?: ws.root).absolutePath,
             root = ws.root.absolutePath,
             stdinText = stdinText,
+            debug = if (debug) debugCtl else null,
+            breakpoints = breakpoints.flatMap { (rel, lines) ->
+                val abs = runCatching { ws.resolve(rel).absolutePath }.getOrNull()
+                if (abs == null) emptyList() else lines.map { "$abs:$it" }
+            },
         )
+        if (debug && breakpoints.values.all { it.isEmpty() }) {
+            message = "No breakpoints: tap a line number to add one (or put breakpoint() in your code)"
+        }
 
         viewModelScope.launch {
             // Refresh the console view ~8×/s while the script streams output.
@@ -335,6 +454,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
             ticker.cancel()
             if (result == null) {
                 running = false
+                debugging = false
                 status = "Python is busy"
                 message = "Python is busy with a terminal command. Press ^C in the Terminal tab."
                 return@launch
@@ -349,6 +469,8 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
             }
             errorLine = result.errorLine
             running = false
+            debugging = false
+            paused = null
             val secs = String.format(Locale.US, "%.2fs", result.elapsedSeconds)
             status = when {
                 result.ok -> "✓ Finished in $secs" + if (bitmaps.isNotEmpty()) " · ${bitmaps.size} plot(s)" else ""
@@ -374,6 +496,10 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun stop() {
+        if (paused != null) {
+            debugStep("stop")
+            return
+        }
         status = "Stopping…"
         viewModelScope.launch {
             if (!engine.stop() && running) {
@@ -438,6 +564,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
                 val cursor = editor.selection.start.coerceAtMost(disk.length)
                 recordUndo(editor)
                 editor = TextFieldValue(disk, TextRange(cursor))
+                scheduleLint()
                 message = "${Workspace.nameOf(currentFile)} was changed outside the editor: reloaded"
             }
         }
@@ -465,6 +592,8 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         completion = Completion.EMPTY
         lastSnapshotAt = 0
         updateUndoFlags()
+        if (problemsFile != path) problems.clear()
+        scheduleLint(150)
     }
 
     fun openFile(path: String) {
@@ -596,6 +725,8 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         HashMap(docs).forEach { (k, v) -> docs.remove(k); docs[moved(k)] = v }
         currentFile = moved(currentFile)
         expanded = expanded.map { moved(it) }.toSet()
+        breakpoints = breakpoints.mapKeys { (k, _) -> moved(k) }
+        saveBreakpoints()
         prefs.edit().putStringSet("expanded", expanded).apply()
         persistTabs()
         refreshTree()
@@ -667,4 +798,617 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun newServerToken(): String = RemoteServer.resetToken(getApplication())
+
+    // =========================================================================
+    // Settings
+    // =========================================================================
+    fun toggleAutoClose() {
+        autoClose = !autoClose
+        prefs.edit().putBoolean("auto_close", autoClose).apply()
+    }
+
+    fun toggleLint() {
+        lintEnabled = !lintEnabled
+        prefs.edit().putBoolean("lint", lintEnabled).apply()
+        if (lintEnabled) scheduleLint(0) else problems.clear()
+    }
+
+    fun toggleFormatOnSave() {
+        formatOnSave = !formatOnSave
+        prefs.edit().putBoolean("format_on_save", formatOnSave).apply()
+    }
+
+    // =========================================================================
+    // Problems (pyflakes + syntax check, like Pylance/Flake8 squiggles)
+    // =========================================================================
+    private fun scheduleLint(delayMs: Long = 700) {
+        lintJob?.cancel()
+        if (!lintEnabled || !isPython || !pythonReady) {
+            if (!isPython) problems.clear()
+            return
+        }
+        val text = editor.text
+        val path = currentFile
+        val abs = runCatching { ws.resolve(path).absolutePath }.getOrNull() ?: return
+        lintJob = viewModelScope.launch {
+            delay(delayMs)
+            val r = engine.diagnostics(text, abs)
+            if (currentFile == path && editor.text == text) {
+                problems.clear()
+                problems.addAll(r)
+                problemsFile = path
+            }
+        }
+    }
+
+    /** line -> isError, for the gutter colours. */
+    val problemLines: Map<Int, Boolean> by derivedStateOf {
+        if (problemsFile != currentFile) emptyMap()
+        else problems.groupBy { it.line }.mapValues { (_, ps) -> ps.any { it.isError } }
+    }
+
+    /** Underlines for problems + highlights for find matches. */
+    val editorMarks: List<Mark> by derivedStateOf {
+        val text = editor.text
+        val out = ArrayList<Mark>()
+        if (problemsFile == currentFile) {
+            for (p in problems.take(200)) {
+                val start = EditorLogic.offsetOf(text, p.line, p.col)
+                val end = EditorLogic.offsetOf(text, p.line, p.end).coerceAtLeast(start + 1)
+                out.add(Mark(start, end, if (p.isError) ERROR_STYLE else WARNING_STYLE))
+            }
+        }
+        if (findOpen) {
+            val sel = editor.selection
+            for (r in findMatches.take(1000)) {
+                val current = sel.min == r.first && sel.max == r.last + 1
+                out.add(Mark(r.first, r.last + 1, if (current) FIND_CURRENT_STYLE else FIND_STYLE))
+            }
+        }
+        out
+    }
+
+    fun problemCounts(): Pair<Int, Int> =
+        problems.count { it.isError } to problems.count { !it.isError }
+
+    fun goToProblem(p: Problem) {
+        selectedTab = 0
+        val start = EditorLogic.offsetOf(editor.text, p.line, p.col)
+        val end = EditorLogic.offsetOf(editor.text, p.line, p.end).coerceAtLeast(start)
+        editor = editor.copy(selection = TextRange(start, end), composition = null)
+    }
+
+    // =========================================================================
+    // Language features (jedi): docs, definition, references, rename, outline
+    // =========================================================================
+    private fun absPath(): String? = runCatching { ws.resolve(currentFile).absolutePath }.getOrNull()
+
+    private fun needPython(): Boolean {
+        if (!isPython) {
+            message = "This works in .py files"
+            return false
+        }
+        if (!pythonReady) {
+            message = "Python is still starting"
+            return false
+        }
+        return true
+    }
+
+    /** Hover docs for the name at the cursor. */
+    fun showDocs() {
+        if (!needPython()) return
+        val abs = absPath() ?: return
+        val snap = editor
+        viewModelScope.launch {
+            val (l, c) = EditorLogic.lineAndColumn(snap)
+            val d = engine.doc(snap.text, l, c, abs, ws.root.absolutePath)
+            if (d.isNullOrBlank()) message = "No documentation for this spot"
+            else docPopup = EditorLogic.wordAt(snap).ifEmpty { "Documentation" } to d
+        }
+    }
+
+    /** Long-press on a suggestion: show its documentation. */
+    fun suggestionDocs(s: Suggestion) {
+        if (s.type == "snippet") {
+            docPopup = "${s.name} · ${s.detail}" to s.insert.replace("\$0", "│")
+            return
+        }
+        val abs = absPath() ?: return
+        val snap = editor
+        viewModelScope.launch {
+            val (l, c) = EditorLogic.lineAndColumn(snap)
+            val d = engine.completionDoc(snap.text, l, c, abs, ws.root.absolutePath, s.name)
+            docPopup = s.name to (d ?: "No documentation")
+        }
+    }
+
+    /** F12. */
+    fun goToDefinition() {
+        if (!needPython()) return
+        val abs = absPath() ?: return
+        val snap = editor
+        viewModelScope.launch {
+            val (l, c) = EditorLogic.lineAndColumn(snap)
+            val res = engine.goto(snap.text, l, c, abs, ws.root.absolutePath)
+            val editable = res.filter { it.path.isNotEmpty() && ws.relative(File(it.path)) != null }
+            when {
+                res.isEmpty() -> message = "No definition found"
+                editable.size == 1 -> openAt(editable[0])
+                editable.size > 1 -> locationResults = "Definitions of ${res[0].name}" to editable
+                else -> docPopup = res[0].name to (
+                    (res[0].doc ?: "") + "\n\n(Defined in a library: ${res[0].path.ifEmpty { "built-in" }})"
+                    )
+            }
+        }
+    }
+
+    /** Shift+F12. */
+    fun findReferences() {
+        if (!needPython()) return
+        val abs = absPath() ?: return
+        val snap = editor
+        val word = EditorLogic.wordAt(snap)
+        viewModelScope.launch {
+            val (l, c) = EditorLogic.lineAndColumn(snap)
+            val refs = engine.references(snap.text, l, c, abs, ws.root.absolutePath)
+            if (refs.isEmpty()) message = "No references found"
+            else locationResults = "${refs.size} reference(s) to $word" to refs
+        }
+    }
+
+    /** Opens a definition / reference / search hit and selects it. */
+    fun openAt(loc: CodeLocation) {
+        val rel = ws.relative(File(loc.path))
+        if (rel == null || rel.isEmpty()) {
+            docPopup = loc.name to (loc.doc ?: loc.path)
+            return
+        }
+        if (rel != currentFile) openFile(rel)
+        if (rel != currentFile) return
+        selectedTab = 0
+        val start = EditorLogic.offsetOf(editor.text, loc.line, loc.col)
+        val wantEnd = start + loc.name.length
+        val end = if (wantEnd <= editor.text.length && editor.text.substring(start, wantEnd) == loc.name) wantEnd else start
+        editor = editor.copy(selection = TextRange(start, end), composition = null)
+    }
+
+    /** F2: ask for the new name. */
+    fun askRename() {
+        if (!needPython()) return
+        val w = EditorLogic.wordAt(editor)
+        if (w.isEmpty() || w.first().isDigit()) {
+            message = "Put the cursor on a name first"
+            return
+        }
+        renameRequest = w
+    }
+
+    fun renameSymbol(newName: String) {
+        renameRequest = null
+        if (!needPython()) return
+        save(silent = true)
+        val abs = absPath() ?: return
+        val snap = editor
+        viewModelScope.launch {
+            val (l, c) = EditorLogic.lineAndColumn(snap)
+            val (files, err) = engine.rename(snap.text, l, c, abs, ws.root.absolutePath, newName.trim())
+            if (err != null) {
+                message = err
+                return@launch
+            }
+            var n = 0
+            for ((path, text) in files) {
+                if (path == abs) {
+                    val cursor = editor.selection.start.coerceAtMost(text.length)
+                    recordUndo(editor)
+                    editor = TextFieldValue(text, TextRange(cursor))
+                    dirty = true
+                    save(silent = true)
+                    n++
+                } else {
+                    val rel = ws.relative(File(path)) ?: continue
+                    runCatching { ws.write(rel, text) }.onSuccess { n++ }
+                }
+            }
+            onDiskChanged()
+            scheduleLint(0)
+            message = "Renamed to ${newName.trim()} in $n file(s)"
+        }
+    }
+
+    /** Shift+Alt+F. */
+    fun formatDocument(thenSave: Boolean = false) {
+        if (!needPython()) return
+        val snap = editor
+        viewModelScope.launch {
+            val f = engine.formatCode(snap.text)
+            when {
+                f == null -> message = "Formatter (autopep8) isn't available"
+                editor.text != snap.text -> Unit // user kept typing; skip
+                f == snap.text -> if (!thenSave) message = "Already formatted"
+                else -> {
+                    val line = EditorLogic.lineAndColumn(snap).first
+                    val r = EditorLogic.lineRange(f, line)
+                    applyEdit(TextFieldValue(f, TextRange(r.min)))
+                    if (!thenSave) message = "Formatted"
+                }
+            }
+            if (thenSave) save()
+        }
+    }
+
+    /** Ctrl+S: format first when "Format on save" is on. */
+    fun saveCommand() {
+        if (formatOnSave && isPython && pythonReady) formatDocument(thenSave = true) else save()
+    }
+
+    /** Outline of the current file (for "@" in the command palette). */
+    suspend fun symbols(): List<CodeSymbol> {
+        if (!isPython || !pythonReady) return emptyList()
+        val abs = absPath() ?: return emptyList()
+        return engine.outline(editor.text, abs, ws.root.absolutePath)
+    }
+
+    fun goToSymbol(sym: CodeSymbol) {
+        selectedTab = 0
+        val start = EditorLogic.offsetOf(editor.text, sym.line, sym.col)
+        val end = (start + sym.name.length).coerceAtMost(editor.text.length)
+        editor = editor.copy(selection = TextRange(start, end), composition = null)
+    }
+
+    fun goToLineNumber(line: Int) {
+        selectedTab = 0
+        val r = EditorLogic.lineRange(editor.text, line.coerceAtLeast(1))
+        editor = editor.copy(selection = TextRange(r.min), composition = null)
+    }
+
+    // =========================================================================
+    // Line editing commands
+    // =========================================================================
+    fun toggleComment() = applyEdit(EditorLogic.toggleComment(editor))
+    fun duplicateLines() = applyEdit(EditorLogic.duplicateLines(editor))
+    fun moveLines(up: Boolean) = applyEdit(EditorLogic.moveLines(editor, up))
+    fun deleteLines() = applyEdit(EditorLogic.deleteLines(editor))
+    fun indent(outdent: Boolean) {
+        val multi = editor.text.substring(editor.selection.min, editor.selection.max).contains('\n')
+        when {
+            multi -> applyEdit(EditorLogic.indentLines(editor, outdent))
+            outdent -> applyEdit(EditorLogic.dedent(editor))
+            else -> applyEdit(EditorLogic.insert(editor, EditorLogic.INDENT))
+        }
+    }
+
+    fun selectAll() {
+        editor = editor.copy(selection = TextRange(0, editor.text.length))
+    }
+
+    // =========================================================================
+    // Find / replace in the file
+    // =========================================================================
+    private fun findRegexOrNull(): Regex? {
+        if (findQuery.isEmpty()) return null
+        val body = if (findRegex) findQuery else Regex.escape(findQuery)
+        val pattern = if (findWord) "\\b(?:$body)\\b" else body
+        val opts = if (findCase) emptySet() else setOf(RegexOption.IGNORE_CASE)
+        return runCatching { Regex(pattern, opts) }.getOrNull()
+    }
+
+    val findMatches: List<IntRange> by derivedStateOf {
+        if (!findOpen) emptyList()
+        else findRegexOrNull()?.findAll(editor.text)?.filter { !it.range.isEmpty() }
+            ?.take(5000)?.map { it.range }?.toList() ?: emptyList()
+    }
+
+    /** Index of the selected match ("3 of 12"), or -1. */
+    val findPosition: Int by derivedStateOf {
+        val sel = editor.selection
+        findMatches.indexOfFirst { it.first == sel.min && it.last + 1 == sel.max }
+    }
+
+    fun openFind(replace: Boolean) {
+        findOpen = true
+        replaceOpen = replace
+        selectedTab = 0
+        val sel = editor.selection
+        if (!sel.collapsed) {
+            val t = editor.text.substring(sel.min, sel.max)
+            if (!t.contains('\n')) findQuery = t
+        }
+    }
+
+    fun closeFind() {
+        findOpen = false
+        replaceOpen = false
+    }
+
+    fun findNext(forward: Boolean = true) {
+        val m = findMatches
+        if (m.isEmpty()) {
+            if (findQuery.isNotEmpty()) {
+                message = if (findRegexOrNull() == null) "Invalid regular expression" else "No results"
+            }
+            return
+        }
+        val sel = editor.selection
+        val r = if (forward) m.firstOrNull { it.first >= sel.max } ?: m.first()
+        else m.lastOrNull { it.last + 1 <= sel.min } ?: m.last()
+        editor = editor.copy(selection = TextRange(r.first, r.last + 1), composition = null)
+    }
+
+    private fun replacementFor(match: String): String {
+        val re = findRegexOrNull() ?: return replaceText
+        return if (findRegex) runCatching { re.replace(match, replaceText) }.getOrDefault(replaceText) else replaceText
+    }
+
+    fun replaceCurrent() {
+        val idx = findPosition
+        if (idx < 0) {
+            findNext(true)
+            return
+        }
+        val r = findMatches[idx]
+        val matched = editor.text.substring(r.first, r.last + 1)
+        val rep = replacementFor(matched)
+        val text = editor.text.substring(0, r.first) + rep + editor.text.substring(r.last + 1)
+        applyEdit(TextFieldValue(text, TextRange(r.first + rep.length)))
+        findNext(true)
+    }
+
+    fun replaceAll() {
+        val re = findRegexOrNull() ?: return
+        val count = findMatches.size
+        if (count == 0) {
+            message = "No results"
+            return
+        }
+        val rep = replaceText
+        val text = if (findRegex) re.replace(editor.text, rep) else re.replace(editor.text) { rep }
+        applyEdit(TextFieldValue(text, TextRange(editor.selection.start.coerceAtMost(text.length))))
+        message = "Replaced $count"
+    }
+
+    // =========================================================================
+    // Search in all files (Ctrl+Shift+F)
+    // =========================================================================
+    fun searchInFiles(query: String, caseSensitive: Boolean) {
+        if (query.isBlank()) return
+        save(silent = true)
+        viewModelScope.launch {
+            val hits = withContext(Dispatchers.IO) {
+                val out = ArrayList<CodeLocation>()
+                for ((rel, size, _) in ws.listRecursive()) {
+                    if (size > 1_000_000) continue
+                    if (rel.substringAfterLast('.', "").lowercase(Locale.US) !in TEXT_EXT) continue
+                    val f = ws.resolve(rel)
+                    val lines = runCatching { f.readLines() }.getOrNull() ?: continue
+                    lines.forEachIndexed { i, line ->
+                        val col = line.indexOf(query, ignoreCase = !caseSensitive)
+                        if (col >= 0 && out.size < 1000) {
+                            out.add(CodeLocation(f.absolutePath, i + 1, col, line.substring(col, col + query.length), "", line.trim(), null))
+                        }
+                    }
+                    if (out.size >= 1000) break
+                }
+                out
+            }
+            if (hits.isEmpty()) message = "No results for \"$query\""
+            else locationResults = "${hits.size}${if (hits.size >= 1000) "+" else ""} result(s) for \"$query\"" to hits
+        }
+    }
+
+    /** Workspace files for quick open (Ctrl+P). */
+    fun allFiles(): List<String> = ws.listRecursive().map { it.first }.sorted()
+
+    // =========================================================================
+    // Run selection / tests
+    // =========================================================================
+    /** Shift+Enter: run the selection (or current line) in the Python console. */
+    fun runSelection() {
+        if (!needPython()) return
+        val code = EditorLogic.selectionOrLine(editor)
+        if (code.isBlank()) return
+        selectedTab = 2
+        terminal.runInConsole(code.trimIndent(), ws.resolve(currentFile).parentFile ?: ws.root)
+    }
+
+    fun runTests() {
+        save(silent = true)
+        selectedTab = 2
+        terminal.runAtRoot("python -m pytest -q")
+    }
+
+    // =========================================================================
+    // Breakpoints + debugger
+    // =========================================================================
+    private fun loadBreakpoints(): Map<String, Set<Int>> {
+        val rows = (prefs.getString("breakpoints", "") ?: "").split('\n')
+        val pairs = rows.mapNotNull { row ->
+            val i = row.lastIndexOf('\t')
+            val line = if (i > 0) row.substring(i + 1).toIntOrNull() else null
+            if (line == null) null else row.substring(0, i) to line
+        }
+        return pairs.groupBy({ it.first }, { it.second }).mapValues { it.value.toSet() }
+    }
+
+    private fun saveBreakpoints() {
+        val rows = breakpoints.flatMap { (p, ls) -> ls.map { "$p\t$it" } }
+        prefs.edit().putString("breakpoints", rows.joinToString("\n")).apply()
+    }
+
+    val currentBreakpoints: Set<Int> get() = breakpoints[currentFile] ?: emptySet()
+
+    /** Tap on a line number / F9. */
+    fun toggleBreakpoint(line: Int) {
+        if (!isPython) {
+            message = "Breakpoints work in .py files"
+            return
+        }
+        val cur = breakpoints[currentFile] ?: emptySet()
+        val next = if (line in cur) cur - line else cur + line
+        val without = breakpoints - currentFile
+        breakpoints = if (next.isEmpty()) without else without + (currentFile to next)
+        saveBreakpoints()
+    }
+
+    fun toggleBreakpointAtCursor() = toggleBreakpoint(EditorLogic.lineAndColumn(editor).first)
+
+    fun clearBreakpoints() {
+        breakpoints = emptyMap()
+        saveBreakpoints()
+        message = "All breakpoints removed"
+    }
+
+    /** The debug line marker for the file in the editor. */
+    val debugLine: Int?
+        get() = paused?.takeIf { it.rel == currentFile }?.line
+
+    /** continue / over / into / out / stop */
+    fun debugStep(cmd: String) {
+        if (paused == null) return
+        paused = null
+        status = if (cmd == "stop") "Stopping…" else "Running…"
+        debugCommands.put(cmd)
+    }
+
+    fun debugEval(expr: String) {
+        if (expr.isBlank()) return
+        if (paused == null) {
+            message = "Evaluate works while paused at a breakpoint"
+            return
+        }
+        debugLog.add("> $expr")
+        debugCommands.put("eval:$expr")
+    }
+
+    private val debugCtl = object : DebugController {
+        override fun paused(file: String, line: Int, varsJson: String, stackJson: String): String {
+            val vars = runCatching {
+                val a = JSONArray(varsJson)
+                (0 until a.length()).map { i ->
+                    val o = a.getJSONObject(i)
+                    DebugVar(o.optString("name"), o.optString("type"), o.optString("value"), o.optString("scope"))
+                }
+            }.getOrDefault(emptyList())
+            val stack = runCatching {
+                val a = JSONArray(stackJson)
+                (0 until a.length()).map { i ->
+                    val o = a.getJSONObject(i)
+                    StackFrame(o.optString("file"), o.optInt("line"), o.optString("func"))
+                }
+            }.getOrDefault(emptyList())
+            val rel = ws.relative(File(file))
+            viewModelScope.launch(Dispatchers.Main) { onPaused(DebugPause(file, rel, line, vars, stack)) }
+            return debugCommands.take()
+        }
+
+        override fun evalResult(text: String) {
+            viewModelScope.launch(Dispatchers.Main) { debugLog.add(text) }
+        }
+    }
+
+    private fun onPaused(p: DebugPause) {
+        val sameSpot = paused?.let { it.file == p.file && it.line == p.line } == true
+        paused = p
+        status = "⏸ Paused at ${Workspace.nameOf(p.rel ?: p.file)}:${p.line}"
+        if (sameSpot) return // just refreshed after an evaluate
+        if (p.rel != null) {
+            if (p.rel != currentFile) openFile(p.rel)
+            if (p.rel == currentFile) {
+                val r = EditorLogic.lineRange(editor.text, p.line)
+                editor = editor.copy(selection = TextRange(r.min), composition = null)
+            }
+        }
+        if (selectedTab != 4) selectedTab = 0
+    }
+
+    fun openFrame(f: StackFrame) {
+        val rel = ws.relative(File(f.file)) ?: return
+        openFile(rel)
+        goToLineNumber(f.line)
+    }
+
+    // =========================================================================
+    // Hardware keyboard (Samsung DeX / Bluetooth keyboard): VS Code shortcuts
+    // =========================================================================
+    fun onShortcut(e: KeyEvent): Boolean {
+        if (e.type != KeyEventType.KeyDown) return false
+        val ctrl = e.isCtrlPressed
+        val shift = e.isShiftPressed
+        val alt = e.isAltPressed
+        val k = e.key
+        // Editing keys only belong to the editor (Tab in the terminal must stay Tab).
+        val inEditor = selectedTab == 0 && currentFile.isNotEmpty()
+        val editKey = (k == Key.Tab && !ctrl) || (shift && k == Key.Enter) ||
+            (alt && (k == Key.DirectionUp || k == Key.DirectionDown)) ||
+            (ctrl && (k == Key.Slash || k == Key.A || k == Key.Z || k == Key.Y || k == Key.K))
+        if (editKey && !inEditor) return false
+        when {
+            ctrl && shift && k == Key.P -> palette = ">"
+            ctrl && shift && k == Key.O -> palette = "@"
+            ctrl && shift && k == Key.F -> palette = "%"
+            ctrl && shift && k == Key.K -> deleteLines()
+            ctrl && shift && k == Key.M -> selectedTab = 3
+            ctrl && shift && k == Key.Z -> redo()
+            ctrl && k == Key.S -> saveCommand()
+            ctrl && k == Key.Z -> undo()
+            ctrl && k == Key.Y -> redo()
+            ctrl && k == Key.Slash -> toggleComment()
+            ctrl && k == Key.F -> openFind(false)
+            ctrl && k == Key.H -> openFind(true)
+            ctrl && k == Key.P -> palette = ""
+            ctrl && k == Key.G -> palette = ":"
+            ctrl && k == Key.B -> explorerRequests++
+            ctrl && k == Key.W -> if (currentFile.isNotEmpty()) closeTab(currentFile)
+            ctrl && k == Key.Tab -> nextTab(if (shift) -1 else 1)
+            ctrl && k == Key.Spacebar -> triggerSuggest()
+            ctrl && k == Key.Grave -> selectedTab = 2
+            ctrl && k == Key.A -> selectAll()
+            ctrl && k == Key.F5 -> runOrStop()
+            shift && alt && k == Key.F -> formatDocument()
+            shift && alt && (k == Key.DirectionDown || k == Key.DirectionUp) -> duplicateLines()
+            alt && k == Key.DirectionUp -> moveLines(true)
+            alt && k == Key.DirectionDown -> moveLines(false)
+            shift && k == Key.Enter -> runSelection()
+            shift && k == Key.F12 -> findReferences()
+            shift && k == Key.F5 -> if (running) stop()
+            shift && k == Key.F11 -> debugStep("out")
+            shift && k == Key.Tab -> indent(outdent = true)
+            k == Key.Tab -> indent(outdent = false)
+            k == Key.F1 -> palette = ">"
+            k == Key.F2 -> askRename()
+            k == Key.F5 -> debugOrContinue()
+            k == Key.F9 -> toggleBreakpointAtCursor()
+            k == Key.F10 -> debugStep("over")
+            k == Key.F11 -> debugStep("into")
+            k == Key.F12 -> goToDefinition()
+            k == Key.Escape && findOpen -> closeFind()
+            else -> return false
+        }
+        return true
+    }
+
+    override fun onCleared() {
+        // Never leave the script thread waiting for a debugger command.
+        if (paused != null) debugCommands.put("stop")
+        super.onCleared()
+    }
+
+    fun nextTab(delta: Int) {
+        if (openTabs.isEmpty()) return
+        val i = openTabs.indexOf(currentFile)
+        val n = ((i + delta) % openTabs.size + openTabs.size) % openTabs.size
+        openFile(openTabs[n])
+    }
+
+    private companion object {
+        val ERROR_STYLE = SpanStyle(background = IdeColors.error.copy(alpha = 0.22f), textDecoration = TextDecoration.Underline)
+        val WARNING_STYLE = SpanStyle(background = IdeColors.className.copy(alpha = 0.16f), textDecoration = TextDecoration.Underline)
+        val FIND_STYLE = SpanStyle(background = IdeColors.accent.copy(alpha = 0.28f))
+        val FIND_CURRENT_STYLE = SpanStyle(background = IdeColors.number.copy(alpha = 0.55f))
+        val TEXT_EXT = setOf(
+            "py", "txt", "md", "csv", "json", "yaml", "yml", "toml", "cfg", "ini", "html",
+            "css", "js", "sh", "xml", "tsv", "sql", "",
+        )
+    }
 }

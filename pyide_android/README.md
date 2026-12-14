@@ -18,6 +18,15 @@ Built for arm64-v8a only (Galaxy S26 and every other modern phone).
 | Output | stdout, and stderr in red; tracebacks show your line with a "Go to line" button |
 | Plots | `plt.show()` / `plt.savefig()` / leftover figures are shown in-app; tap to zoom |
 | `input()` | Type input lines in **Program input** on the Output tab |
+| IntelliSense | Project-aware completions (your own modules too), signatures, **snippets** (`def`, `class`, `for`, `try`, `main`, `plot`, `sklearn`, `test`…). Long-press a suggestion for its docs. Ctrl+Space forces suggestions |
+| Python tooling | **ⓘ Docs** (hover info), **Go to Definition** (F12, across files), **Find All References** (Shift+F12), **Rename Symbol** (F2, whole project), **Format Document** (autopep8, optional format on save), **Outline / Go to Symbol** (@ in the palette) |
+| Problems | Live pyflakes + syntax check as you type: red/yellow underlines, coloured line numbers, Problems tab, ✗/⚠ counts in the status bar |
+| Run and Debug | Tap a line number for a breakpoint (or `breakpoint()`), ▶ Start debugging: stops there, Continue / Step Over / Into / Out / Stop, Variables (locals + globals), Call stack, Watch / debug console to evaluate expressions |
+| Editing | Auto-closing brackets/quotes, toggle comment, duplicate / move / delete line, indent/outdent selection, Find & Replace (case, whole word, regex), Search in all files, Go to line |
+| Command palette | 🔍 or ⚡ key: type to open files, `>` for every command (with its VS Code shortcut), `@` symbols, `:` line, `%` search all files |
+| Run selection | Shift+Enter / palette: runs the selected lines in the Python console, keeping variables (like Jupyter) |
+| Tests | `pytest` built in: palette → Run Tests, or `pytest` / `python -m pytest` / `python -m unittest` in the Terminal |
+| Keyboard | With a Bluetooth keyboard or DeX, VS Code shortcuts work: Ctrl+S, Ctrl+Z/Y, Ctrl+/, Ctrl+F/H, Ctrl+P, Ctrl+Shift+P, F5, F9, F10, F11, F12, F2, Alt+↑/↓, Shift+Alt+F, Ctrl+` … |
 | Explorer (☰) | VS Code-style file tree: create **files of any type and folders** (also `a/b.py` in one go), rename, delete, import, run. Tap a folder to open it, ⋮ or long-press for actions |
 | Editor tabs | Every opened file gets a tab; tap to switch, × to close. Tabs are remembered. Syntax colours for `.py`, plain text for `.txt/.csv/.json/.md` |
 | Terminal tab | Real Android shell in your project folder: `ls`, `cd`, `mkdir`, `cat`, `cp`, `mv`, `rm`, `grep`, `find`… plus `python file.py args` (with live `input()`), `python -c "…"`, `python` (>>> console), `pip list`, `code file.py` (opens in editor). Keys: ^C, ↑ ↓ history, symbols |
@@ -71,7 +80,8 @@ pyide_android/
     └── src/main/
         ├── AndroidManifest.xml
         ├── python/runner.py      ← runs code, streams stdout/stderr, captures plots, Stop
-        ├── python/completer.py   ← jedi code suggestions (+ fallback)
+        ├── python/completer.py   ← jedi code suggestions + snippets (+ fallback)
+        ├── python/langserver.py  ← docs, definition, references, rename, outline, pyflakes, autopep8
         ├── assets/starters/      ← the 3 lesson files
         ├── assets/pypocket_client.sh ← the Termux `pypocket` command (served at /client)
         └── java/com/pypocket/ide/
@@ -98,6 +108,7 @@ build exists **only for Python 3.10**, which fixes everything else:
 | pandas | 2.1.3 | newest Android build |
 | scikit-learn | 1.3.2 | newest Android build |
 | matplotlib | 3.6.0 | newest Android build for 3.10 |
+| pyflakes / autopep8 / pytest | 3.2.0 / 2.3.2 / 8.3.5 | pure Python: Problems, Format Document, tests |
 
 Everything you'll learn in the next year works on these versions.
 
@@ -189,6 +200,8 @@ Big frameworks like TensorFlow/PyTorch aren't available this way.
 - The Terminal is a simple line terminal, not a full-screen one: `vim`, `top`
   and other full-screen programs don't work there (use Termux for those).
   Each command runs on its own, so `cd` sticks but `export` doesn't.
+- Not included from VS Code: extensions marketplace, git UI, Jupyter notebooks,
+  multi-cursor, code folding, minimap. (Use Termux + git with the shared folder.)
 - Android's built-in shell tools (toybox) are basic; there's no `git` or `gcc`
   in the app. Use Termux with the shared folder for those.
 - Code suggestions come from static analysis (jedi). They're very good for

@@ -13,8 +13,8 @@ android {
         applicationId = "com.pypocket.ide"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
 
         ndk {
             // Galaxy S26 (and every modern phone) is 64-bit ARM. Shipping one ABI
@@ -82,6 +82,10 @@ chaquopy {
             install("matplotlib==3.6.0")
             install("requests")
             install("jedi")                 // pure-Python engine behind editor code suggestions
+            // VS Code-style Python tooling (all pure Python):
+            install("pyflakes==3.2.0")      // live Problems (unused imports, undefined names…)
+            install("autopep8==2.3.2")      // Format Document
+            install("pytest==8.3.5")        // Run tests / `pytest` in the terminal
         }
     }
 }

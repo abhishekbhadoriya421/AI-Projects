@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -50,7 +51,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -72,7 +73,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import com.pypocket.ide.ui.CodeEditor
+import com.pypocket.ide.ui.CommandPalette
+import com.pypocket.ide.ui.DebugPanel
+import com.pypocket.ide.ui.DebugToolbar
+import com.pypocket.ide.ui.DocDialog
+import com.pypocket.ide.ui.FindBar
+import com.pypocket.ide.ui.LocationsDialog
+import com.pypocket.ide.ui.PaletteCommand
+import com.pypocket.ide.ui.ProblemsPanel
+import com.pypocket.ide.ui.SettingsDialog
+import com.pypocket.ide.ui.StatusBar
+import com.pypocket.ide.ui.EditorLogic
+import java.io.File
 import com.pypocket.ide.ui.ConfirmDeleteDialog
 import com.pypocket.ide.ui.ConnectDialog
 import com.pypocket.ide.ui.EditorTabs
@@ -185,6 +199,7 @@ fun IdeScreen(
     var deleteTarget by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var showConnect by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
     var importDir by remember { mutableStateOf("") }
     var token by remember { mutableStateOf(vm.serverToken) }
     val server by ServerService.state.collectAsState()
@@ -202,6 +217,13 @@ fun IdeScreen(
     LaunchedEffect(server.error) { server.error?.let { vm.message = it } }
 
     BackHandler(enabled = drawer.isOpen) { scope.launch { drawer.close() } }
+    BackHandler(enabled = !drawer.isOpen && vm.findOpen) { vm.closeFind() }
+    LaunchedEffect(vm.explorerRequests) {
+        if (vm.explorerRequests > 0) {
+            vm.refreshTree()
+            drawer.open()
+        }
+    }
 
     fun closeDrawer() = scope.launch { drawer.close() }
 
@@ -272,6 +294,9 @@ fun IdeScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { vm.palette = "" }) {
+                            Icon(Icons.Filled.Search, "Command palette / quick open")
+                        }
                         if (vm.selectedTab == 0) {
                             IconButton(onClick = vm::undo, enabled = vm.canUndo) {
                                 Icon(Icons.AutoMirrored.Filled.Undo, "Undo")
@@ -289,7 +314,7 @@ fun IdeScreen(
                                 DropdownMenuItem(
                                     text = { Text("Save") },
                                     leadingIcon = { Icon(Icons.Filled.Save, null) },
-                                    onClick = { menuOpen = false; vm.save() },
+                                    onClick = { menuOpen = false; vm.saveCommand() },
                                 )
                                 DropdownMenuItem(text = { Text("New file…") }, onClick = {
                                     menuOpen = false
@@ -306,14 +331,15 @@ fun IdeScreen(
                                 })
                                 DropdownMenuItem(text = { Text("Share / export file") }, onClick = { menuOpen = false; onShare() })
                                 HorizontalDivider()
-                                DropdownMenuItem(text = { Text("Connect Termux…") }, onClick = { menuOpen = false; showConnect = true })
+                                DropdownMenuItem(text = { Text("Command palette…") }, onClick = { menuOpen = false; vm.palette = ">" })
+                                DropdownMenuItem(text = { Text("Find / replace") }, onClick = { menuOpen = false; vm.openFind(true) })
+                                DropdownMenuItem(text = { Text("Search in all files…") }, onClick = { menuOpen = false; vm.palette = "%" })
+                                DropdownMenuItem(text = { Text("Format document") }, onClick = { menuOpen = false; vm.formatDocument() })
+                                DropdownMenuItem(text = { Text("▶ Start debugging") }, onClick = { menuOpen = false; vm.debugOrContinue() })
+                                DropdownMenuItem(text = { Text("Run tests (pytest)") }, onClick = { menuOpen = false; vm.runTests() })
                                 HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = { Text(if (vm.suggestionsEnabled) "Turn code suggestions off" else "Turn code suggestions on") },
-                                    onClick = { menuOpen = false; vm.toggleSuggestions() },
-                                )
-                                DropdownMenuItem(text = { Text("Font larger  A+") }, onClick = { vm.changeFontSize(1f) })
-                                DropdownMenuItem(text = { Text("Font smaller  A−") }, onClick = { vm.changeFontSize(-1f) })
+                                DropdownMenuItem(text = { Text("Connect Termux…") }, onClick = { menuOpen = false; showConnect = true })
+                                DropdownMenuItem(text = { Text("Settings…") }, onClick = { menuOpen = false; showSettings = true })
                                 HorizontalDivider()
                                 DropdownMenuItem(text = { Text("Clear output") }, onClick = { menuOpen = false; vm.clearOutput() })
                                 DropdownMenuItem(text = { Text("Restore starter lessons") }, onClick = { menuOpen = false; vm.restoreLessons() })
@@ -328,12 +354,14 @@ fun IdeScreen(
                     .fillMaxSize()
                     .padding(inner)
                     .consumeWindowInsets(inner)
-                    .imePadding(), // keeps the symbol bar glued to the top of the keyboard
+                    .imePadding() // keeps the symbol bar glued to the top of the keyboard
+                    .onPreviewKeyEvent { vm.onShortcut(it) }, // hardware keyboard: VS Code shortcuts
             ) {
-                TabRow(
+                ScrollableTabRow(
                     selectedTabIndex = vm.selectedTab,
                     containerColor = IdeColors.surface,
                     contentColor = IdeColors.accent,
+                    edgePadding = 0.dp,
                 ) {
                     Tab(selected = vm.selectedTab == 0, onClick = { vm.selectedTab = 0 }, text = { Text("Editor") })
                     Tab(selected = vm.selectedTab == 1, onClick = { vm.selectedTab = 1 }, text = {
@@ -347,6 +375,13 @@ fun IdeScreen(
                     Tab(selected = vm.selectedTab == 2, onClick = { vm.selectedTab = 2 }, text = {
                         Text(if (vm.terminal.busy) "Terminal ●" else "Terminal")
                     })
+                    Tab(selected = vm.selectedTab == 3, onClick = { vm.selectedTab = 3 }, text = {
+                        val (e, w) = vm.problemCounts()
+                        Text(if (e + w > 0) "Problems ${e + w}" else "Problems", color = if (e > 0) IdeColors.error else Color.Unspecified)
+                    })
+                    Tab(selected = vm.selectedTab == 4, onClick = { vm.selectedTab = 4 }, text = {
+                        Text(if (vm.paused != null) "Debug ⏸" else if (vm.debugging) "Debug ●" else "Debug")
+                    })
                 }
                 when (vm.selectedTab) {
                     0 -> {
@@ -357,6 +392,31 @@ fun IdeScreen(
                             onSelect = vm::openFile,
                             onClose = { vm.closeTab(it) },
                         )
+                        if (vm.debugging) {
+                            val p = vm.paused
+                            DebugToolbar(
+                                pausedAt = p?.let { "${Workspace.nameOf(it.rel ?: it.file)}:${it.line}" },
+                                onContinue = { vm.debugStep("continue") },
+                                onOver = { vm.debugStep("over") },
+                                onInto = { vm.debugStep("into") },
+                                onOut = { vm.debugStep("out") },
+                                onStop = { vm.runOrStop() },
+                            )
+                        }
+                        if (vm.findOpen) {
+                            FindBar(
+                                query = vm.findQuery, onQuery = { vm.findQuery = it },
+                                replace = vm.replaceText, onReplace = { vm.replaceText = it },
+                                showReplace = vm.replaceOpen, onToggleReplace = { vm.replaceOpen = !vm.replaceOpen },
+                                matchCase = vm.findCase, onMatchCase = { vm.findCase = !vm.findCase },
+                                regex = vm.findRegex, onRegex = { vm.findRegex = !vm.findRegex },
+                                word = vm.findWord, onWord = { vm.findWord = !vm.findWord },
+                                position = vm.findPosition, count = vm.findMatches.size,
+                                onNext = { vm.findNext(true) }, onPrev = { vm.findNext(false) },
+                                onReplaceOne = vm::replaceCurrent, onReplaceAll = vm::replaceAll,
+                                onClose = vm::closeFind,
+                            )
+                        }
                         Box(Modifier.weight(1f)) {
                             if (vm.currentFile.isEmpty()) {
                                 Text(
@@ -371,11 +431,34 @@ fun IdeScreen(
                                     fontSize = vm.fontSize,
                                     errorLine = vm.errorLine,
                                     highlight = vm.isPython,
+                                    marks = vm.editorMarks,
+                                    breakpoints = vm.currentBreakpoints,
+                                    debugLine = vm.debugLine,
+                                    problemLines = vm.problemLines,
+                                    onGutterTap = vm::toggleBreakpoint,
                                 )
                             }
                         }
                         if (vm.currentFile.isNotEmpty()) {
-                            SuggestionBar(completion = vm.completion, onPick = vm::pickSuggestion)
+                            val (line, col) = EditorLogic.lineAndColumn(vm.editor)
+                            val (errs, warns) = vm.problemCounts()
+                            StatusBar(
+                                line = line, col = col + 1, errors = errs, warnings = warns,
+                                language = if (vm.isPython) "Python 3.10" else vm.currentFile.substringAfterLast('.', "Plain text").uppercase(),
+                                extra = when {
+                                    vm.paused != null -> "⏸ Debug"
+                                    vm.debugging -> "● Debug"
+                                    server.running -> "⇄ Termux"
+                                    else -> null
+                                },
+                                onProblems = { vm.selectedTab = 3 },
+                                onGoToLine = { vm.palette = ":" },
+                            )
+                            SuggestionBar(
+                                completion = vm.completion,
+                                onPick = vm::pickSuggestion,
+                                onLongPress = vm::suggestionDocs,
+                            )
                             SymbolBar(onKey = vm::insertSymbol)
                         }
                     }
@@ -388,6 +471,30 @@ fun IdeScreen(
                             stdinText = vm.stdinText,
                             onStdinChange = { vm.stdinText = it },
                             onGoToLine = vm::goToLine,
+                        )
+                    }
+                    3 -> Box(Modifier.weight(1f)) {
+                        ProblemsPanel(
+                            problems = if (vm.problemsFile == vm.currentFile) vm.problems else emptyList(),
+                            fileName = Workspace.nameOf(vm.currentFile).ifEmpty { "No file" },
+                            lintEnabled = vm.lintEnabled,
+                            onOpen = vm::goToProblem,
+                            onEnableLint = vm::toggleLint,
+                        )
+                    }
+                    4 -> Box(Modifier.weight(1f)) {
+                        DebugPanel(
+                            debugging = vm.debugging,
+                            pause = vm.paused,
+                            breakpoints = vm.breakpoints,
+                            log = vm.debugLog,
+                            canDebug = vm.isPython && vm.pythonReady && !vm.running,
+                            onStart = vm::debugOrContinue,
+                            onStep = { if (it == "stop") vm.runOrStop() else vm.debugStep(it) },
+                            onEval = vm::debugEval,
+                            onFrame = vm::openFrame,
+                            onBreakpoint = { file, line -> vm.openFile(file); vm.goToLineNumber(line) },
+                            onClearBreakpoints = vm::clearBreakpoints,
                         )
                     }
                     else -> Box(Modifier.weight(1f)) {
@@ -443,6 +550,53 @@ fun IdeScreen(
             onDismiss = { deleteTarget = null },
         )
     }
+    vm.palette?.let { initial ->
+        CommandPalette(
+            initial = initial,
+            files = remember(initial) { vm.allFiles() },
+            commands = paletteCommands(vm, onNewFile = { nameRequest = NameRequest.NewFile(Workspace.parentOf(vm.currentFile)) },
+                onNewFolder = { nameRequest = NameRequest.NewFolder(Workspace.parentOf(vm.currentFile)) },
+                onSettings = { showSettings = true }, onConnect = { showConnect = true }, onShare = onShare),
+            loadSymbols = { vm.symbols() },
+            onOpenFile = vm::openFile,
+            onSymbol = vm::goToSymbol,
+            onLine = vm::goToLineNumber,
+            onSearch = { vm.searchInFiles(it, caseSensitive = false) },
+            onDismiss = { vm.palette = null },
+        )
+    }
+    vm.docPopup?.let { (title, text) ->
+        DocDialog(title, text) { vm.docPopup = null }
+    }
+    vm.locationResults?.let { (title, items) ->
+        LocationsDialog(
+            title = title,
+            items = items,
+            relative = { p -> vm.ws.relative(File(p)) ?: p },
+            onOpen = vm::openAt,
+            onDismiss = { vm.locationResults = null },
+        )
+    }
+    vm.renameRequest?.let { old ->
+        NameDialog(
+            title = "Rename symbol $old",
+            initial = old,
+            confirmLabel = "Rename",
+            hint = "Renames it everywhere it's used, in all files of the project (F2)",
+            onConfirm = { vm.renameSymbol(it) },
+            onDismiss = { vm.renameRequest = null },
+        )
+    }
+    if (showSettings) {
+        SettingsDialog(
+            suggestions = vm.suggestionsEnabled, onSuggestions = vm::toggleSuggestions,
+            autoClose = vm.autoClose, onAutoClose = vm::toggleAutoClose,
+            lint = vm.lintEnabled, onLint = vm::toggleLint,
+            formatOnSave = vm.formatOnSave, onFormatOnSave = vm::toggleFormatOnSave,
+            fontSize = vm.fontSize, onFont = vm::changeFontSize,
+            onDismiss = { showSettings = false },
+        )
+    }
     if (showConnect) {
         ConnectDialog(
             serverOn = server.running,
@@ -483,3 +637,69 @@ private fun RunButton(running: Boolean, ready: Boolean, onClick: () -> Unit) {
         }
     }
 }
+
+/** Everything the command palette (">") can do, with VS Code's shortcuts. */
+private fun paletteCommands(
+    vm: IdeViewModel,
+    onNewFile: () -> Unit,
+    onNewFolder: () -> Unit,
+    onSettings: () -> Unit,
+    onConnect: () -> Unit,
+    onShare: () -> Unit,
+): List<PaletteCommand> = listOf(
+    PaletteCommand("Go to Definition", "F12", vm::goToDefinition),
+    PaletteCommand("Show Documentation (hover)", "ⓘ", vm::showDocs),
+    PaletteCommand("Find All References", "Shift+F12", vm::findReferences),
+    PaletteCommand("Rename Symbol", "F2", vm::askRename),
+    PaletteCommand("Format Document (autopep8)", "Shift+Alt+F") { vm.formatDocument() },
+    PaletteCommand("Trigger Suggest", "Ctrl+Space", vm::triggerSuggest),
+    PaletteCommand("Go to Symbol in File…", "Ctrl+Shift+O") { vm.palette = "@" },
+    PaletteCommand("Go to Line…", "Ctrl+G") { vm.palette = ":" },
+    PaletteCommand("Go to File…", "Ctrl+P") { vm.palette = "" },
+    PaletteCommand("Find", "Ctrl+F") { vm.openFind(false) },
+    PaletteCommand("Replace", "Ctrl+H") { vm.openFind(true) },
+    PaletteCommand("Search in All Files…", "Ctrl+Shift+F") { vm.palette = "%" },
+    PaletteCommand("Toggle Line Comment", "Ctrl+/", vm::toggleComment),
+    PaletteCommand("Duplicate Line", "Shift+Alt+↓", vm::duplicateLines),
+    PaletteCommand("Move Line Up", "Alt+↑") { vm.moveLines(true) },
+    PaletteCommand("Move Line Down", "Alt+↓") { vm.moveLines(false) },
+    PaletteCommand("Delete Line", "Ctrl+Shift+K", vm::deleteLines),
+    PaletteCommand("Indent Lines", "Tab") { vm.indent(false) },
+    PaletteCommand("Outdent Lines", "Shift+Tab") { vm.indent(true) },
+    PaletteCommand("Select All", "Ctrl+A", vm::selectAll),
+    PaletteCommand("Run Python File", "Ctrl+F5") { if (!vm.running) vm.runOrStop() },
+    PaletteCommand("Start Debugging / Continue", "F5", vm::debugOrContinue),
+    PaletteCommand("Step Over", "F10") { vm.debugStep("over") },
+    PaletteCommand("Step Into", "F11") { vm.debugStep("into") },
+    PaletteCommand("Step Out", "Shift+F11") { vm.debugStep("out") },
+    PaletteCommand("Stop", "Shift+F5") { if (vm.running) vm.runOrStop() },
+    PaletteCommand("Toggle Breakpoint", "F9", vm::toggleBreakpointAtCursor),
+    PaletteCommand("Remove All Breakpoints", "", vm::clearBreakpoints),
+    PaletteCommand("Run Selection/Line in Python Console", "Shift+Enter", vm::runSelection),
+    PaletteCommand("Run Tests (pytest)", "", vm::runTests),
+    PaletteCommand("Open Python Console (REPL)", "") {
+        vm.selectedTab = 2
+        if (!vm.terminal.replMode) vm.terminal.runAtRoot("python")
+    },
+    PaletteCommand("Show Problems", "Ctrl+Shift+M") { vm.selectedTab = 3 },
+    PaletteCommand("Show Terminal", "Ctrl+`") { vm.selectedTab = 2 },
+    PaletteCommand("Show Output", "") { vm.selectedTab = 1 },
+    PaletteCommand("Show Run and Debug", "") { vm.selectedTab = 4 },
+    PaletteCommand("Show Explorer", "Ctrl+B") { vm.explorerRequests++ },
+    PaletteCommand("New File…", "", onNewFile),
+    PaletteCommand("New Folder…", "", onNewFolder),
+    PaletteCommand("Save", "Ctrl+S", vm::saveCommand),
+    PaletteCommand("Close Editor", "Ctrl+W") { if (vm.currentFile.isNotEmpty()) vm.closeTab(vm.currentFile) },
+    PaletteCommand("Next Editor", "Ctrl+Tab") { vm.nextTab(1) },
+    PaletteCommand("Share / Export File", "", onShare),
+    PaletteCommand("Toggle Code Suggestions", "", vm::toggleSuggestions),
+    PaletteCommand("Toggle Auto-close Brackets", "", vm::toggleAutoClose),
+    PaletteCommand("Toggle Live Problems", "", vm::toggleLint),
+    PaletteCommand("Toggle Format on Save", "", vm::toggleFormatOnSave),
+    PaletteCommand("Font Size: Larger", "") { vm.changeFontSize(1f) },
+    PaletteCommand("Font Size: Smaller", "") { vm.changeFontSize(-1f) },
+    PaletteCommand("Clear Output", "", vm::clearOutput),
+    PaletteCommand("Restore Starter Lessons", "", vm::restoreLessons),
+    PaletteCommand("Settings…", "", onSettings),
+    PaletteCommand("Connect Termux…", "", onConnect),
+)

@@ -171,6 +171,50 @@ class TerminalSession(
 
     fun clear() = buffer.clear()
 
+    /** Runs [line] as if typed, from the workspace root (e.g. "Run tests"). */
+    fun runAtRoot(line: String) {
+        if (busy) {
+            buffer.append("Busy: press ^C first\n", ConsoleBuffer.ERROR); return
+        }
+        if (replMode) {
+            replMode = false
+            replMore = false
+        }
+        cwd = ws.root
+        updatePrompt()
+        submit(line)
+    }
+
+    /**
+     * VS Code's "Run Selection/Line in Python Terminal": runs [code] in the
+     * >>> console (entering it if needed), so variables stay for later lines.
+     */
+    fun runInConsole(code: String, dir: File) {
+        if (busy) {
+            buffer.append("Busy: press ^C first\n", ConsoleBuffer.ERROR); return
+        }
+        if (!replMode) {
+            replMode = true
+            replMore = false
+            buffer.append("Python console (selection runs here; exit() to leave)\n", ConsoleBuffer.INFO)
+        }
+        updatePrompt()
+        val shown = code.lines().mapIndexed { i, l -> (if (i == 0) ">>> " else "... ") + l }.joinToString("\n")
+        buffer.append(shown + "\n", ConsoleBuffer.PROMPT)
+        busy = true
+        inputQueue.clear()
+        scope.launch {
+            val imgs = engine.replExec(code, dir.absolutePath, buffer, this@TerminalSession)
+            busy = false
+            if (imgs == null) buffer.append("Python is busy with another run. Stop it first.\n", ConsoleBuffer.ERROR)
+            else if (imgs.isNotEmpty()) {
+                onPlots(imgs)
+                buffer.append("[${imgs.size} plot(s) → Output tab]\n", ConsoleBuffer.INFO)
+            }
+            updatePrompt()
+        }
+    }
+
     /** Called by Python's input() on the script thread: wait for the user to type a line. */
     override fun readLine(): String? {
         val line = inputQueue.take()
@@ -188,6 +232,7 @@ class TerminalSession(
             "clear", "cls" -> buffer.clear()
             "help" -> buffer.append(HELP, ConsoleBuffer.INFO)
             "python", "python3", "py" -> python(args.drop(1))
+            "pytest" -> python(listOf("-m", "pytest") + args.drop(1))
             "pip", "pip3" -> pip(args.drop(1))
             "code", "open", "edit" -> openInEditor(args.drop(1))
             "exit" -> buffer.append("(this terminal stays open; switch tabs to leave)\n", ConsoleBuffer.INFO)
@@ -251,9 +296,12 @@ class TerminalSession(
                 }
                 runPython(code, File(cwd, "<string>").absolutePath, args.drop(2))
             }
-            args[0] == "-m" -> buffer.append(
-                "python -m isn't supported here. Run a file instead: python file.py\n", ConsoleBuffer.ERROR,
-            )
+            args[0] == "-m" -> {
+                val mod = args.getOrNull(1) ?: run {
+                    buffer.append("python -m needs a module, e.g. python -m pytest\n", ConsoleBuffer.ERROR); return
+                }
+                runPython("", File(cwd, mod).absolutePath, args.drop(2), module = mod)
+            }
             args[0] == "--version" || args[0] == "-V" -> buffer.append("Python 3.10 (Chaquopy)\n", ConsoleBuffer.NORMAL)
             else -> {
                 val f = File(args[0]).let { if (it.isAbsolute) it else File(cwd, args[0]) }
@@ -268,13 +316,16 @@ class TerminalSession(
         }
     }
 
-    private fun runPython(code: String, filePath: String, argv: List<String>, workDir: File = cwd) {
+    private fun runPython(
+        code: String, filePath: String, argv: List<String>, workDir: File = cwd, module: String? = null,
+    ) {
         inputQueue.clear()
         busy = true
         scope.launch {
             val req = RunRequest(
                 code = code, filePath = filePath, workDir = workDir.absolutePath,
                 root = ws.root.absolutePath, argv = argv, reader = this@TerminalSession,
+                module = module,
             )
             val result = engine.run(req, buffer)
             busy = false
@@ -429,6 +480,8 @@ class TerminalSession(
             |  echo, grep, find, head, tail, wc, du, date …   (~ = workspace root)
             |python file.py [args]   run a script (input() reads from this terminal)
             |python -c "code"        run one line of code
+            |python -m module        run a module: python -m pytest, -m unittest, -m json.tool
+            |pytest                  run your tests (test_*.py files)
             |python                  interactive >>> console, exit() to leave
             |pip list                installed libraries
             |code file.py            open (or create) a file in the editor

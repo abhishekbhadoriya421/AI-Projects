@@ -15,7 +15,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.PlatformTextStyle
@@ -50,6 +58,12 @@ fun CodeEditor(
     errorLine: Int?,
     modifier: Modifier = Modifier,
     highlight: Boolean = true,
+    marks: List<Mark> = emptyList(),
+    breakpoints: Set<Int> = emptySet(),
+    debugLine: Int? = null,
+    problemLines: Map<Int, Boolean> = emptyMap(), // line -> isError
+    onGutterTap: (Int) -> Unit = {},
+    onShortcut: (KeyEvent) -> Boolean = { false },
 ) {
     val style = remember(fontSize) {
         TextStyle(
@@ -65,23 +79,32 @@ fun CodeEditor(
         )
     }
     val lineCount = remember(value.text) { value.text.count { it == '\n' } + 1 }
-    val gutterText = remember(lineCount, errorLine) {
+    val gutterText = remember(lineCount, errorLine, breakpoints, debugLine, problemLines) {
         buildAnnotatedString {
             for (i in 1..lineCount) {
-                if (i == errorLine) {
-                    withStyle(SpanStyle(color = IdeColors.error, fontWeight = FontWeight.Bold)) {
+                when {
+                    i == debugLine -> withStyle(SpanStyle(color = IdeColors.className, fontWeight = FontWeight.Bold)) {
+                        append(if (i in breakpoints) "●➜$i" else "➜ $i")
+                    }
+                    i in breakpoints -> withStyle(SpanStyle(color = IdeColors.error, fontWeight = FontWeight.Bold)) {
                         append("● $i")
                     }
-                } else {
-                    append(i.toString())
+                    i == errorLine -> withStyle(SpanStyle(color = IdeColors.error, fontWeight = FontWeight.Bold)) {
+                        append("✗ $i")
+                    }
+                    problemLines[i] == true -> withStyle(SpanStyle(color = IdeColors.error)) { append(i.toString()) }
+                    problemLines[i] == false -> withStyle(SpanStyle(color = IdeColors.className)) { append(i.toString()) }
+                    else -> append(i.toString())
                 }
                 if (i < lineCount) append('\n')
             }
         }
     }
-    val transformation = remember(highlight) {
-        if (highlight) PythonVisualTransformation() else VisualTransformation.None
+    val transformation = remember(highlight, marks) {
+        if (highlight || marks.isNotEmpty()) PythonVisualTransformation(marks, python = highlight)
+        else VisualTransformation.None
     }
+    var gutterLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
 
@@ -96,11 +119,21 @@ fun CodeEditor(
                 text = gutterText,
                 style = style.copy(color = IdeColors.gutterText, textAlign = TextAlign.End),
                 softWrap = false,
+                onTextLayout = { gutterLayout = it },
                 modifier = Modifier
                     .background(IdeColors.gutter)
                     .heightIn(min = viewportHeight)
-                    .widthIn(min = 36.dp)
-                    .padding(start = 6.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                    .widthIn(min = 40.dp)
+                    .padding(start = 6.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)
+                    // Tap a line number to add/remove a breakpoint (like VS Code's red dot).
+                    .pointerInput(lineCount) {
+                        detectTapGestures { pos ->
+                            val layout = gutterLayout ?: return@detectTapGestures
+                            if (pos.y <= layout.size.height) {
+                                onGutterTap(layout.getLineForVerticalPosition(pos.y) + 1)
+                            }
+                        }
+                    },
             )
             BoxWithConstraints(Modifier.weight(1f)) {
                 val minWidth = maxWidth
@@ -117,6 +150,7 @@ fun CodeEditor(
                             keyboardType = KeyboardType.Ascii,
                         ),
                         modifier = Modifier
+                            .onPreviewKeyEvent { onShortcut(it) }
                             .widthIn(min = minWidth)
                             .heightIn(min = viewportHeight)
                             .padding(start = 8.dp, end = 48.dp, top = 8.dp, bottom = 8.dp),

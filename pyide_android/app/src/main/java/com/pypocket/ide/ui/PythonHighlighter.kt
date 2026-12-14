@@ -106,7 +106,29 @@ object PythonHighlighter {
     }
 }
 
-class PythonVisualTransformation : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(PythonHighlighter.highlight(text.text), OffsetMapping.Identity)
+/** Extra styling on top of the colours: problem underlines, find matches. */
+data class Mark(val start: Int, val end: Int, val style: SpanStyle)
+
+class PythonVisualTransformation(
+    private val marks: List<Mark> = emptyList(),
+    private val python: Boolean = true,
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val base = if (python) PythonHighlighter.highlight(text.text) else AnnotatedString(text.text)
+        if (marks.isEmpty()) return TransformedText(base, OffsetMapping.Identity)
+        val b = AnnotatedString.Builder(base)
+        val n = text.length
+        for (m in marks) {
+            val s = m.start.coerceIn(0, n)
+            val e = m.end.coerceIn(s, n)
+            if (e > s) b.addStyle(m.style, s, e)
+        }
+        return TransformedText(b.toAnnotatedString(), OffsetMapping.Identity)
+    }
+
+    // Recreated whenever marks change; equality lets Compose skip identical ones.
+    override fun equals(other: Any?) =
+        other is PythonVisualTransformation && other.marks == marks && other.python == python
+
+    override fun hashCode() = marks.hashCode() * 31 + python.hashCode()
 }

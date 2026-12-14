@@ -79,7 +79,54 @@ def _fallback(code, prefix):
     return items[:MAX_ITEMS]
 
 
-def complete(code, line, col):
+# VS Code-style snippets: offered when the word is typed at the start of a line.
+# "$0" marks where the cursor goes; "\n" lines get the current indentation.
+SNIPPETS = [
+    ("def", "def function", "def ${name}($0):\n    pass"),
+    ("defs", "def method(self)", "def ${name}(self$0):\n    pass"),
+    ("class", "class with __init__", "class ${Name}:\n    def __init__(self$0):\n        pass"),
+    ("for", "for … in range", "for i in range($0):\n    pass"),
+    ("fore", "for … in iterable", "for item in $0:\n    pass"),
+    ("forenum", "for i, x in enumerate", "for i, item in enumerate($0):\n    pass"),
+    ("while", "while loop", "while $0:\n    pass"),
+    ("if", "if", "if $0:\n    pass"),
+    ("ifelse", "if / else", "if $0:\n    pass\nelse:\n    pass"),
+    ("elif", "elif", "elif $0:\n    pass"),
+    ("try", "try / except", "try:\n    $0\nexcept Exception as e:\n    print(e)"),
+    ("tryf", "try / except / finally", "try:\n    $0\nexcept Exception as e:\n    print(e)\nfinally:\n    pass"),
+    ("with", "with open(…)", "with open(\"$0\") as f:\n    data = f.read()"),
+    ("main", "if __name__ == '__main__'", "def main():\n    $0\n\n\nif __name__ == \"__main__\":\n    main()"),
+    ("ifmain", "if __name__ == '__main__'", "if __name__ == \"__main__\":\n    $0"),
+    ("lambda", "lambda", "lambda x: $0"),
+    ("listcomp", "list comprehension", "[x for x in $0]"),
+    ("dictcomp", "dict comprehension", "{k: v for k, v in $0.items()}"),
+    ("imp", "import numpy/pandas/plt", "import numpy as np\nimport pandas as pd\nimport matplotlib.pyplot as plt\n$0"),
+    ("plot", "matplotlib plot", "plt.plot($0)\nplt.title(\"\")\nplt.xlabel(\"\")\nplt.ylabel(\"\")\nplt.show()"),
+    ("sklearn", "train/test split + model", "from sklearn.model_selection import train_test_split\n"
+     "from sklearn.linear_model import LogisticRegression\n\n"
+     "X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)\n"
+     "model = LogisticRegression(max_iter=1000)\nmodel.fit(X_train, y_train)\n"
+     "print(\"accuracy:\", model.score(X_test, y_test))$0"),
+    ("test", "pytest test function", "def test_${name}():\n    assert $0"),
+]
+
+
+def _snippets(code, line, col, prefix):
+    if not prefix:
+        return []
+    lines = code.split("\n")
+    before = lines[line - 1][:col] if 1 <= line <= len(lines) else ""
+    if before.strip() != prefix:  # only at the start of a statement
+        return []
+    out = []
+    for key, label, body in SNIPPETS:
+        if key.startswith(prefix):
+            out.append({"name": key, "insert": body.replace("${name}", "name").replace("${Name}", "Name"),
+                        "type": "snippet", "detail": label})
+    return out
+
+
+def complete(code, line, col, path=None, root=None):
     prefix = _current_prefix(code, line, col)
     items = []
     signature = None
@@ -88,7 +135,11 @@ def complete(code, line, col):
     jedi = _load_jedi()
     if jedi is not None:
         try:
-            script = jedi.Script(code, path="main.py", environment=_env)
+            if path:
+                import langserver
+                script = langserver._script(code, path, root)
+            else:
+                script = jedi.Script(code, path="main.py", environment=_env)
             show_private = prefix.startswith("_")
             for c in script.complete(line, col):
                 name = c.name_with_symbols
@@ -116,4 +167,10 @@ def complete(code, line, col):
 
     # Don't suggest exactly what's already typed.
     items = [it for it in items if it["insert"] != prefix]
+    snips = _snippets(code, line, col, prefix)
+    if snips:
+        # Keywords first (typing "for" should still offer the keyword), then snippets.
+        exact = [it for it in items if it["name"] == prefix]
+        items = exact + snips + [it for it in items if it not in exact]
+        items = items[:MAX_ITEMS + len(snips)]
     return {"items": items, "signature": signature, "param": param, "prefix": prefix}
