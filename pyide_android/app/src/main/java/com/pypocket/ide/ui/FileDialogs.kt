@@ -2,6 +2,7 @@ package com.pypocket.ide.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -34,6 +35,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 @Composable
 fun FilesDialog(
@@ -93,12 +95,14 @@ fun NameDialog(
     title: String,
     initial: String,
     confirmLabel: String,
+    hint: String? = null,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    // Pre-select the part before ".py" so typing replaces just the name.
+    // Pre-select the part before the extension so typing replaces just the name.
     var value by remember {
-        mutableStateOf(TextFieldValue(initial, TextRange(0, initial.removeSuffix(".py").length)))
+        val dot = initial.lastIndexOf('.')
+        mutableStateOf(TextFieldValue(initial, TextRange(0, if (dot > 0) dot else initial.length)))
     }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -106,6 +110,7 @@ fun NameDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
+          Column {
             OutlinedTextField(
                 value = value,
                 onValueChange = { value = it },
@@ -116,6 +121,8 @@ fun NameDialog(
                 ),
                 modifier = Modifier.focusRequester(focus),
             )
+            hint?.let { Text(it, color = IdeColors.dim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
+          }
         },
         confirmButton = {
             TextButton(
@@ -128,11 +135,11 @@ fun NameDialog(
 }
 
 @Composable
-fun ConfirmDeleteDialog(name: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+fun ConfirmDeleteDialog(name: String, isFolder: Boolean = false, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Delete $name?") },
-        text = { Text("This can't be undone.") },
+        text = { Text(if (isFolder) "The folder and everything inside it will be deleted. This can't be undone." else "This can't be undone.") },
         confirmButton = { TextButton(onClick = onConfirm) { Text("Delete", color = IdeColors.error) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

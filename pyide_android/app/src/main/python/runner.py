@@ -3,16 +3,22 @@ PyPocket execution bridge.
 
 Kotlin calls into this module through Chaquopy:
 
-    warmup()                         -> pre-imports numpy/pandas/matplotlib once
-    run_code(code, stdin, cwd, sink) -> runs a script, returns a result dict
-    stop()                           -> raises KeyboardInterrupt in the running script
+    warmup()                          -> pre-imports numpy/pandas/matplotlib once
+    run_code(code, stdin, cwd, sink, filename, argv, reader, root)
+                                      -> runs a script, returns a result dict
+    repl_push(line, sink, cwd, reader)-> one line of the interactive >>> console
+    repl_reset()                      -> forget the console's variables
+    stop()                            -> raises KeyboardInterrupt in the running code
 
 `sink` is a Kotlin object with a `write(text: String, isError: Boolean)` method.
+`reader` (optional) is a Kotlin object whose `readLine()` blocks until the user
+types a line in the terminal and returns it (or None at end of input).
 Output is streamed to it line by line, so long-running scripts (model training
 loops, etc.) show progress live instead of all at the end.
 """
 
 import builtins
+import code as _code_mod
 import ctypes
 import io
 import linecache
@@ -84,6 +90,74 @@ class _SinkStream(io.TextIOBase):
                 self._sink.write(text, self._is_error)
             except Exception:
                 pass  # never let a UI problem crash the user's script
+
+
+class _ReaderStream(io.TextIOBase):
+    """sys.stdin backed by the terminal: readline() waits for the user to type."""
+
+    def __init__(self, reader, echo):
+        super().__init__()
+        self._reader = reader
+        self._echo = echo
+
+    def readable(self):
+        return True
+
+    def isatty(self):
+        return True
+
+    def readline(self, size=-1):
+        line = self._reader.readLine()
+        if line is None:
+            return ""
+        line = str(line)
+        return line + "\n"
+
+    def read(self, size=-1):
+        parts = []
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            parts.append(line)
+        return "".join(parts)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+
+def _make_input(out, stdin, live):
+    def _input(prompt=""):
+        out.write(str(prompt))
+        out.flush()
+        line = stdin.readline()
+        if not line:
+            raise EOFError(
+                "input() ran out of data." if live else
+                "input() ran out of data. Type your input lines in the "
+                "'Program input' box on the Output tab, one per line, "
+                "or run the file from the Terminal tab to type answers live."
+            )
+        line = line.rstrip("\n")
+        if not live:  # the terminal already shows what the user typed
+            out.write(line + "\n")
+        return line
+    return _input
+
+
+def _purge_user_modules(roots):
+    """Forget modules imported from the workspace so edits are picked up next run."""
+    roots = [os.path.abspath(r) + os.sep for r in roots if r]
+    for name, mod in list(sys.modules.items()):
+        f = getattr(mod, "__file__", None) or ""
+        if f and any(os.path.abspath(f).startswith(r) for r in roots):
+            sys.modules.pop(name, None)
 
 
 # --------------------------------------------------------------------------
@@ -225,25 +299,33 @@ def _set_async_exc():
     return None
 
 
-def _error_line_from_tb(tb):
+def _error_line_from_tb(tb, filename=SCRIPT_NAME):
     line = None
     while tb is not None:
-        if tb.tb_frame.f_code.co_filename == SCRIPT_NAME:
+        if tb.tb_frame.f_code.co_filename == filename:
             line = tb.tb_lineno
         tb = tb.tb_next
     return line
 
 
-def run_code(code, stdin_text, cwd, sink):
-    """Execute `code` as if it were a fresh `python main.py` run.
+def run_code(code, stdin_text, cwd, sink, filename=None, argv=None, reader=None, root=None):
+    """Execute `code` as if it were a fresh `python <filename>` run.
+
+    cwd      -> working directory (the script's own folder); also sys.path[0]
+                so `import helpers` finds helpers.py next to the script
+    filename -> absolute path of the script (for tracebacks and __file__)
+    argv     -> list of extra command-line arguments (sys.argv[1:])
+    reader   -> live terminal input, else `stdin_text` is used for input()
+    root     -> workspace root, also put on sys.path
 
     Returns a dict:
         ok         -> bool, False if an uncaught exception happened
-        error_line -> int | None, last line of main.py in the traceback
+        error_line -> int | None, last line of the script in the traceback
         images     -> list[bytes], PNG plots produced during the run
         elapsed    -> float seconds
     """
     global _run_thread_id
+    filename = str(filename) if filename else SCRIPT_NAME
     with _lock:  # one script at a time
         _images.clear()
         _saved_fig_ids.clear()
@@ -254,60 +336,54 @@ def run_code(code, stdin_text, cwd, sink):
         old_input = builtins.input
         old_cwd = os.getcwd()
         old_argv = sys.argv
-        stdin = io.StringIO(stdin_text or "")
-
-        def _input(prompt=""):
-            # Echo the prompt and the consumed value, like a real terminal would.
-            out.write(str(prompt))
-            line = stdin.readline()
-            if not line:
-                out.flush()
-                raise EOFError(
-                    "input() ran out of data. Type your input lines in the "
-                    "'Program input' box on the Output tab, one per line."
-                )
-            line = line.rstrip("\n")
-            out.write(line + "\n")
-            return line
+        old_path = list(sys.path)
+        live = reader is not None
+        stdin = _ReaderStream(reader, True) if live else io.StringIO(stdin_text or "")
 
         # Make tracebacks show the offending source line.
         lines = code.splitlines(True)
-        linecache.cache[SCRIPT_NAME] = (len(code), None, lines, SCRIPT_NAME)
+        linecache.cache[filename] = (len(code), None, lines, filename)
 
         ok = True
         error_line = None
         t0 = time.time()
         sys.stdout, sys.stderr, sys.stdin = out, err, stdin
-        builtins.input = _input
-        sys.argv = [SCRIPT_NAME]
+        builtins.input = _make_input(out, stdin, live)
+        sys.argv = [filename] + [str(a) for a in (list(argv) if argv is not None else [])]
         _run_thread_id = threading.get_ident()
         try:
             if cwd:
+                cwd = str(cwd)
                 os.makedirs(cwd, exist_ok=True)
                 os.chdir(cwd)
+                sys.path.insert(0, cwd)
+            if root and str(root) != cwd:
+                sys.path.insert(1, str(root))
             if "matplotlib" in code or "matplotlib" in sys.modules:
                 _patch_matplotlib()
             _configure_pandas()
 
-            compiled = compile(code, SCRIPT_NAME, "exec")
-            namespace = {"__name__": "__main__", "__file__": SCRIPT_NAME,
+            compiled = compile(code, filename, "exec")
+            namespace = {"__name__": "__main__", "__file__": filename,
                          "__builtins__": builtins}
             exec(compiled, namespace)
         except SystemExit as e:
             if e.code not in (None, 0):
                 err.write("SystemExit: %s\n" % (e.code,))
+                ok = False
         except KeyboardInterrupt:
             ok = False
             err.write("\n■ Stopped by user\n")
         except SyntaxError as e:
             ok = False
-            error_line = e.lineno
+            if e.filename == filename:
+                error_line = e.lineno
             traceback.print_exception(type(e), e, None, file=err)
         except BaseException as e:
             ok = False
             # Drop our own exec() frame so the traceback starts at the user's code.
             tb = e.__traceback__.tb_next if e.__traceback__ else None
-            error_line = _error_line_from_tb(tb)
+            error_line = _error_line_from_tb(tb, filename)
             traceback.print_exception(type(e), e, tb, file=err)
         finally:
             _run_thread_id = None
@@ -320,6 +396,8 @@ def run_code(code, stdin_text, cwd, sink):
             sys.stdout, sys.stderr, sys.stdin = old_out, old_err, old_in
             builtins.input = old_input
             sys.argv = old_argv
+            sys.path[:] = old_path
+            _purge_user_modules([cwd, root])
             try:
                 os.chdir(old_cwd)
             except OSError:
@@ -331,3 +409,81 @@ def run_code(code, stdin_text, cwd, sink):
             "images": list(_images),
             "elapsed": time.time() - t0,
         }
+
+
+# --------------------------------------------------------------------------
+# Interactive console (">>>" in the Terminal tab)
+# --------------------------------------------------------------------------
+_repl = None
+
+
+def repl_reset():
+    global _repl
+    _repl = None
+
+
+def repl_push(line, sink, cwd=None, reader=None):
+    """Feed one line to the console. Returns True if more lines are needed
+    (e.g. after `def f():`). Plots made here are returned as PNG bytes via
+    repl_images()."""
+    global _repl, _run_thread_id
+    with _lock:
+        if _repl is None:
+            _repl = _code_mod.InteractiveConsole({"__name__": "__console__"})
+        _images.clear()
+        out = _SinkStream(sink, False)
+        err = _SinkStream(sink, True)
+        old_out, old_err, old_in = sys.stdout, sys.stderr, sys.stdin
+        old_input = builtins.input
+        old_cwd = os.getcwd()
+        stdin = _ReaderStream(reader, True) if reader is not None else io.StringIO("")
+        sys.stdout, sys.stderr, sys.stdin = out, err, stdin
+        builtins.input = _make_input(out, stdin, reader is not None)
+        _run_thread_id = threading.get_ident()
+        more = False
+        try:
+            if cwd:
+                os.chdir(str(cwd))
+                if str(cwd) not in sys.path:
+                    sys.path.insert(0, str(cwd))
+            if "matplotlib" in str(line) or "matplotlib" in sys.modules:
+                _patch_matplotlib()
+            more = _repl.push(str(line))
+        except KeyboardInterrupt:
+            err.write("\nKeyboardInterrupt\n")
+            _repl.resetbuffer()
+        except SystemExit:
+            _repl = None
+            raise
+        finally:
+            _run_thread_id = None
+            out.flush()
+            err.flush()
+            sys.stdout, sys.stderr, sys.stdin = old_out, old_err, old_in
+            builtins.input = old_input
+            try:
+                os.chdir(old_cwd)
+            except OSError:
+                pass
+        return bool(more)
+
+
+def repl_images():
+    """PNG bytes of figures shown by the last console line."""
+    imgs = list(_images)
+    _images.clear()
+    return imgs
+
+
+def pip_list():
+    """Installed packages, like `pip list` (pip itself isn't available on Android)."""
+    try:
+        from importlib import metadata
+        rows = sorted({(d.metadata["Name"] or "?", d.version) for d in metadata.distributions()},
+                      key=lambda r: r[0].lower())
+    except Exception as e:  # pragma: no cover
+        return "could not list packages: %s\n" % e
+    width = max([len(n) for n, _ in rows] + [7])
+    lines = ["%s %s" % ("Package".ljust(width), "Version"), "%s %s" % ("-" * width, "-------")]
+    lines += ["%s %s" % (n.ljust(width), v) for n, v in rows]
+    return "\n".join(lines) + "\n"

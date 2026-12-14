@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
@@ -48,6 +49,7 @@ fun CodeEditor(
     fontSize: Float,
     errorLine: Int?,
     modifier: Modifier = Modifier,
+    highlight: Boolean = true,
 ) {
     val style = remember(fontSize) {
         TextStyle(
@@ -77,7 +79,9 @@ fun CodeEditor(
             }
         }
     }
-    val transformation = remember { PythonVisualTransformation() }
+    val transformation = remember(highlight) {
+        if (highlight) PythonVisualTransformation() else VisualTransformation.None
+    }
     val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
 

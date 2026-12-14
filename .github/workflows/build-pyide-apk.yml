@@ -40,7 +40,18 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+
+      # Turn Kotlin compile errors into run annotations, so they can be read
+      # from the run summary (and the public API) without downloading logs.
+      - name: Report compile errors
+        if: failure()
+        run: |
+          grep -E '^e: |error:|What went wrong' -A3 build.log | head -60 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
 
       - name: Rename APK
         run: |

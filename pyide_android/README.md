@@ -18,11 +18,47 @@ Built for arm64-v8a only (Galaxy S26 and every other modern phone).
 | Output | stdout, and stderr in red; tracebacks show your line with a "Go to line" button |
 | Plots | `plt.show()` / `plt.savefig()` / leftover figures are shown in-app; tap to zoom |
 | `input()` | Type input lines in **Program input** on the Output tab |
-| Files | Save / open / new / rename / delete / import / share `.py` files. Autosaves on Run and when you leave the app |
-| Lessons | `01_python_basics.py`, `02_numpy_arrays.py`, `03_ml_intro.py` |
+| Explorer (☰) | VS Code-style file tree: create **files of any type and folders** (also `a/b.py` in one go), rename, delete, import, run. Tap a folder to open it, ⋮ or long-press for actions |
+| Editor tabs | Every opened file gets a tab; tap to switch, × to close. Tabs are remembered. Syntax colours for `.py`, plain text for `.txt/.csv/.json/.md` |
+| Terminal tab | Real Android shell in your project folder: `ls`, `cd`, `mkdir`, `cat`, `cp`, `mv`, `rm`, `grep`, `find`… plus `python file.py args` (with live `input()`), `python -c "…"`, `python` (>>> console), `pip list`, `code file.py` (opens in editor). Keys: ^C, ↑ ↓ history, symbols |
+| Termux link | ⋮ → **Connect Termux**: run app Python from Termux (`pypocket run train.py`), push/pull files and folders, and/or keep the project in **Internal storage/PyPocket** so Termux edits the very same files |
+| Files | Autosaves on Run, on tab switch and when you leave the app |
+| Lessons | `lessons/01_python_basics.py`, `02_numpy_arrays.py`, `03_ml_intro.py` |
 
-Scripts run with their folder as the working directory, so `open("data.csv")` /
-`pd.read_csv("data.csv")` work for files you create there.
+Scripts run with their own folder as the working directory and on `sys.path`, so
+`open("data.csv")`, `pd.read_csv("data.csv")` and `import helpers` (a `helpers.py`
+next to the script) all work. Edited modules are re-imported fresh on every run.
+
+## Using it with Termux
+
+**Option 1: shared folder (same files in both apps).** ⋮ → Connect Termux → turn on
+*Shared project folder* and allow "All files access". Your files move to
+`Internal storage/PyPocket` (old ones are copied). In Termux:
+
+```bash
+termux-setup-storage
+cd ~/storage/shared/PyPocket     # edit with vim/nano, use git, etc.
+```
+
+**Option 2: the `pypocket` command (run code with the app's numpy/pandas/sklearn).**
+⋮ → Connect Termux → turn on *Termux connection* → **Copy setup command** and paste
+it in Termux. It installs the `pypocket` command and logs in with the token. Then:
+
+```bash
+pypocket ls                         # list the app's files
+pypocket run lessons/03_ml_intro.py # live output in Termux; plots saved to plots/
+pypocket run my_local.py            # a file in Termux: uploaded to termux/ and run
+pypocket run quiz.py < answers.txt  # feed input()
+pypocket push my_project            # folder Termux → app
+pypocket pull my_project            # folder app → Termux
+pypocket exec 'import sklearn; print(sklearn.__version__)'
+pypocket open notes.py              # open in the app editor
+pypocket help
+```
+
+The link listens on `127.0.0.1:8765` only (not the network) and needs the token, so
+other devices and apps can't use it. A notification shows while it's on; tap
+**Turn off** there or in the dialog.
 
 ## Project layout
 
@@ -37,12 +73,17 @@ pyide_android/
         ├── python/runner.py      ← runs code, streams stdout/stderr, captures plots, Stop
         ├── python/completer.py   ← jedi code suggestions (+ fallback)
         ├── assets/starters/      ← the 3 lesson files
+        ├── assets/pypocket_client.sh ← the Termux `pypocket` command (served at /client)
         └── java/com/pypocket/ide/
             ├── MainActivity.kt   ← screen layout, top bar, dialogs
             ├── IdeViewModel.kt   ← all state: editor, undo, run, files, suggestions
             ├── PythonEngine.kt   ← Kotlin ↔ Python bridge, console buffer
-            ├── ScriptRepository.kt
-            └── ui/ CodeEditor, PythonHighlighter, EditorLogic, Toolbars, OutputPanel, FileDialogs, Theme
+            ├── Workspace.kt      ← project folder: tree, files/folders, private or /sdcard/PyPocket
+            ├── TerminalSession.kt← Terminal tab: shell commands + built-in python/pip/code
+            ├── RemoteServer.kt   ← localhost API used by the Termux `pypocket` command
+            ├── ServerService.kt  ← foreground service keeping that link alive
+            └── ui/ CodeEditor, Explorer (+ editor tabs), TerminalPanel, ConnectDialog,
+                    PythonHighlighter, EditorLogic, Toolbars, OutputPanel, FileDialogs, Theme
 ```
 
 ## Why the library versions are pinned
@@ -145,5 +186,10 @@ Big frameworks like TensorFlow/PyTorch aren't available this way.
 - **Stop** interrupts at the next Python line. A single long C call
   (`time.sleep(60)`, one huge matrix op) finishes first.
 - No `pip install` inside the app. Libraries are fixed at build time.
+- The Terminal is a simple line terminal, not a full-screen one: `vim`, `top`
+  and other full-screen programs don't work there (use Termux for those).
+  Each command runs on its own, so `cd` sticks but `export` doesn't.
+- Android's built-in shell tools (toybox) are basic; there's no `git` or `gcc`
+  in the app. Use Termux with the shared folder for those.
 - Code suggestions come from static analysis (jedi). They're very good for
   libraries and your own definitions, but can't know values that only exist at runtime.

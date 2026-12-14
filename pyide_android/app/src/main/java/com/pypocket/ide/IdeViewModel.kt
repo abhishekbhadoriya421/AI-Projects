@@ -26,17 +26,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+/** Per-open-file editor state, kept while the file's tab is open. */
+private class DocState(
+    var value: TextFieldValue,
+    val undo: ArrayDeque<TextFieldValue> = ArrayDeque(),
+    val redo: ArrayDeque<TextFieldValue> = ArrayDeque(),
+)
+
 class IdeViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val engine = PythonEngine(app)
-    private val repo = ScriptRepository(app)
+    val ws = Workspace.get(app)
+    private val engine = PythonEngine.get(app)
     private val prefs = app.getSharedPreferences("pypocket", Context.MODE_PRIVATE)
     private val console = ConsoleBuffer()
 
     // ---- Editor state -------------------------------------------------------
     var editor by mutableStateOf(TextFieldValue(""))
         private set
-    var currentFile by mutableStateOf("untitled.py")
+    /** Workspace-relative path of the file in the editor. */
+    var currentFile by mutableStateOf("")
         private set
     var dirty by mutableStateOf(false)
         private set
@@ -45,6 +53,19 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     var completion by mutableStateOf(Completion.EMPTY)
         private set
     var suggestionsEnabled by mutableStateOf(prefs.getBoolean("suggestions", true))
+        private set
+
+    /** Editor tabs, like VS Code's open editors. */
+    val openTabs = mutableStateListOf<String>()
+    private val docs = HashMap<String, DocState>()
+
+    val isPython: Boolean get() = currentFile.endsWith(".py")
+
+    // ---- Explorer -----------------------------------------------------------
+    val tree = mutableStateListOf<FileNode>()
+    var expanded by mutableStateOf(prefs.getStringSet("expanded", emptySet())!!.toSet())
+        private set
+    var workspaceLabel by mutableStateOf(ws.rootLabel)
         private set
 
     // ---- Run / output state -------------------------------------------------
@@ -59,16 +80,22 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var errorLine by mutableStateOf<Int?>(null)
         private set
+    /** The file the last error belongs to (Go to line opens it). */
+    private var errorFile: String? = null
     var stdinText by mutableStateOf("")
 
+    // ---- Terminal -----------------------------------------------------------
+    val terminal = TerminalSession(
+        ws, engine, viewModelScope,
+        onOpenFile = { path -> openFile(path) },
+        onPlots = { pngs -> showPlots(pngs, replace = true) },
+    )
+
     // ---- Misc UI ------------------------------------------------------------
-    val files = mutableStateListOf<String>()
     var selectedTab by mutableIntStateOf(0)
     var message by mutableStateOf<String?>(null)
 
-    // ---- Undo / redo --------------------------------------------------------
-    private val undoStack = ArrayDeque<TextFieldValue>()
-    private val redoStack = ArrayDeque<TextFieldValue>()
+    // ---- Undo / redo (stacks belong to the current DocState) -----------------
     private var lastSnapshotAt = 0L
     var canUndo by mutableStateOf(false)
         private set
@@ -78,15 +105,31 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     private var completionJob: Job? = null
 
     init {
-        repo.installStarters()
-        refreshFiles()
-        val last = prefs.getString("last_file", null)
-        val first = when {
-            last != null && repo.exists(last) -> last
-            files.isNotEmpty() -> files.first()
-            else -> null
+        ws.installStarters()
+        if (prefs.getBoolean("shared_workspace", false) && !ws.canUseShared()) {
+            message = "All-files access was removed, using app storage"
         }
-        if (first != null) loadFile(first) else newFile("main.py")
+        refreshTree()
+
+        // Re-open the tabs from last time.
+        val saved = prefs.getString("open_tabs", null)?.split('\n')?.filter { it.isNotBlank() && isFile(it) }
+            ?: emptyList()
+        openTabs.addAll(saved.distinct())
+        val last = prefs.getString("last_file", null)?.takeIf { isFile(it) }
+        val first = last ?: openTabs.firstOrNull() ?: firstPythonFile()
+        if (first != null) openFile(first) else newFile("", "main.py")
+
+        viewModelScope.launch {
+            ws.events.collect { e ->
+                when (e) {
+                    is WorkspaceEvent.Changed -> onDiskChanged()
+                    is WorkspaceEvent.Open -> {
+                        openFile(e.path)
+                        message = "Opened ${Workspace.nameOf(e.path)} (from Termux)"
+                    }
+                }
+            }
+        }
 
         viewModelScope.launch {
             try {
@@ -100,13 +143,22 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
                 status = "Python failed to start: ${t.message}"
             }
         }
+
+        if (prefs.getBoolean("server_on", false)) {
+            runCatching { ServerService.start(app) }
+        }
     }
+
+    private fun isFile(path: String) = runCatching { ws.resolve(path).isFile }.getOrDefault(false)
+
+    private fun firstPythonFile(): String? =
+        ws.listRecursive().map { it.first }.filter { it.endsWith(".py") }.minOrNull()
 
     // =========================================================================
     // Editing
     // =========================================================================
     fun onEditorChange(incoming: TextFieldValue) {
-        val processed = EditorLogic.process(editor, incoming)
+        val processed = if (isPython) EditorLogic.process(editor, incoming) else incoming
         applyEdit(processed)
     }
 
@@ -122,7 +174,6 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         editor = newValue
         when {
             textChanged -> scheduleCompletion()
-            // Cursor tapped elsewhere: old suggestions no longer apply.
             cursorMoved -> {
                 completionJob?.cancel()
                 completion = Completion.EMPTY
@@ -160,7 +211,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         val prev = if (sel.collapsed && sel.start > 0) snapshot.text[sel.start - 1] else null
         val worthAsking = prev != null &&
             (prev.isLetterOrDigit() || prev == '_' || prev == '.' || prev == '(' || prev == ',')
-        if (!suggestionsEnabled || !pythonReady || !worthAsking) {
+        if (!suggestionsEnabled || !pythonReady || !worthAsking || !isPython) {
             completion = Completion.EMPTY
             return
         }
@@ -174,21 +225,26 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val doc: DocState
+        get() = docs.getOrPut(currentFile) { DocState(editor) }
+
     private fun recordUndo(previous: TextFieldValue) {
         val now = System.currentTimeMillis()
+        val d = doc
         // Group keystrokes typed in quick succession into one undo step.
-        if (undoStack.isEmpty() || now - lastSnapshotAt > 700) {
-            undoStack.addLast(previous)
-            if (undoStack.size > 300) undoStack.removeFirst()
+        if (d.undo.isEmpty() || now - lastSnapshotAt > 700) {
+            d.undo.addLast(previous)
+            if (d.undo.size > 300) d.undo.removeFirst()
         }
         lastSnapshotAt = now
-        redoStack.clear()
+        d.redo.clear()
         updateUndoFlags()
     }
 
     fun undo() {
-        val prev = undoStack.removeLastOrNull() ?: return
-        redoStack.addLast(editor)
+        val d = doc
+        val prev = d.undo.removeLastOrNull() ?: return
+        d.redo.addLast(editor)
         editor = prev
         dirty = true
         lastSnapshotAt = 0
@@ -197,8 +253,9 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun redo() {
-        val next = redoStack.removeLastOrNull() ?: return
-        undoStack.addLast(editor)
+        val d = doc
+        val next = d.redo.removeLastOrNull() ?: return
+        d.undo.addLast(editor)
         editor = next
         dirty = true
         lastSnapshotAt = 0
@@ -206,15 +263,10 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         updateUndoFlags()
     }
 
-    private fun clearHistory() {
-        undoStack.clear()
-        redoStack.clear()
-        updateUndoFlags()
-    }
-
     private fun updateUndoFlags() {
-        canUndo = undoStack.isNotEmpty()
-        canRedo = redoStack.isNotEmpty()
+        val d = docs[currentFile]
+        canUndo = d?.undo?.isNotEmpty() == true
+        canRedo = d?.redo?.isNotEmpty() == true
     }
 
     fun changeFontSize(delta: Float) {
@@ -223,6 +275,7 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun goToLine(line: Int) {
+        errorFile?.let { if (it != currentFile && isFile(it)) openFile(it) }
         editor = editor.copy(selection = EditorLogic.lineRange(editor.text, line), composition = null)
         selectedTab = 0
     }
@@ -237,6 +290,14 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
             message = "Python is still starting, try again in a moment"
             return
         }
+        if (!isPython) {
+            message = "Only .py files can run. Open a Python file first."
+            return
+        }
+        if (engine.busy) {
+            message = "Python is busy (a terminal command is running). Press ^C there first."
+            return
+        }
         save(silent = true)
         console.clear()
         consoleText = AnnotatedString("")
@@ -245,9 +306,17 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
         completion = Completion.EMPTY
         running = true
         selectedTab = 1
-        status = "Running $currentFile…"
-        val code = editor.text
-        val workDir = repo.dir.absolutePath
+        val name = Workspace.nameOf(currentFile)
+        status = "Running $name…"
+        val file = ws.resolve(currentFile)
+        errorFile = currentFile
+        val req = RunRequest(
+            code = editor.text,
+            filePath = file.absolutePath,
+            workDir = (file.parentFile ?: ws.root).absolutePath,
+            root = ws.root.absolutePath,
+            stdinText = stdinText,
+        )
 
         viewModelScope.launch {
             // Refresh the console view ~8×/s while the script streams output.
@@ -262,14 +331,16 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
                     delay(120)
                 }
             }
-            val result = engine.run(code, stdinText, workDir, console)
+            val result = engine.run(req, console)
             ticker.cancel()
-            result.crash?.let { console.write("\n[PyPocket internal error] $it\n", true) }
-            val bitmaps = withContext(Dispatchers.Default) {
-                result.images.mapNotNull { bytes ->
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                }
+            if (result == null) {
+                running = false
+                status = "Python is busy"
+                message = "Python is busy with a terminal command. Press ^C in the Terminal tab."
+                return@launch
             }
+            result.crash?.let { console.write("\n[PyPocket internal error] $it\n", true) }
+            val bitmaps = decode(result.images)
             plots.addAll(bitmaps)
             consoleText = if (console.isEmpty() && bitmaps.isEmpty() && result.ok) {
                 AnnotatedString("(no output)")
@@ -284,6 +355,21 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
                 result.errorLine != null -> "✗ Error on line ${result.errorLine} ($secs)"
                 else -> "✗ Stopped with an error ($secs)"
             }
+            refreshTree() // the script may have created files
+        }
+    }
+
+    private suspend fun decode(images: List<ByteArray>): List<ImageBitmap> =
+        withContext(Dispatchers.Default) {
+            images.mapNotNull { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }
+        }
+
+    /** Plots made from the terminal go to the Output tab too. */
+    private fun showPlots(pngs: List<ByteArray>, replace: Boolean) {
+        viewModelScope.launch {
+            val bmps = decode(pngs)
+            if (replace) plots.clear()
+            plots.addAll(bmps)
         }
     }
 
@@ -306,97 +392,279 @@ class IdeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // =========================================================================
-    // Files
+    // Explorer
     // =========================================================================
-    fun refreshFiles() {
-        files.clear()
-        files.addAll(repo.list())
+    fun refreshTree() {
+        val nodes = runCatching { ws.tree(expanded) }.getOrDefault(emptyList())
+        tree.clear()
+        tree.addAll(nodes)
     }
 
-    private fun loadFile(name: String) {
-        editor = TextFieldValue(repo.read(name))
-        currentFile = name
+    fun toggleFolder(path: String) {
+        expanded = if (path in expanded) expanded - path else expanded + path
+        prefs.edit().putStringSet("expanded", expanded).apply()
+        refreshTree()
+    }
+
+    fun collapseAll() {
+        expanded = emptySet()
+        prefs.edit().putStringSet("expanded", expanded).apply()
+        refreshTree()
+    }
+
+    private fun expandTo(path: String) {
+        val parts = Workspace.parentOf(path).split('/').filter { it.isNotEmpty() }
+        var acc = ""
+        val add = HashSet<String>()
+        for (p in parts) {
+            acc = if (acc.isEmpty()) p else "$acc/$p"
+            add += acc
+        }
+        if (!expanded.containsAll(add)) {
+            expanded = expanded + add
+            prefs.edit().putStringSet("expanded", expanded).apply()
+        }
+    }
+
+    /** Files changed on disk (Termux, terminal, a script): refresh tree and clean tabs. */
+    private fun onDiskChanged() {
+        refreshTree()
+        // Tabs whose file disappeared are closed.
+        for (t in openTabs.toList()) if (!isFile(t) && !(t == currentFile && dirty)) closeTab(t, persist = false)
+        // Reload the open file if it changed outside and has no unsaved edits.
+        if (currentFile.isNotEmpty() && !dirty && isFile(currentFile)) {
+            val disk = runCatching { ws.read(currentFile) }.getOrNull()
+            if (disk != null && disk != editor.text) {
+                val cursor = editor.selection.start.coerceAtMost(disk.length)
+                recordUndo(editor)
+                editor = TextFieldValue(disk, TextRange(cursor))
+                message = "${Workspace.nameOf(currentFile)} was changed outside the editor: reloaded"
+            }
+        }
+        // Background tabs re-read the disk when shown.
+        docs.keys.filter { it != currentFile }.forEach { docs.remove(it) }
+    }
+
+    // =========================================================================
+    // Tabs + files
+    // =========================================================================
+    private fun persistTabs() {
+        prefs.edit()
+            .putString("open_tabs", openTabs.joinToString("\n"))
+            .putString("last_file", currentFile)
+            .apply()
+    }
+
+    private fun loadInto(path: String) {
+        val d = docs[path]
+        editor = d?.value ?: TextFieldValue(ws.read(path))
+        if (d == null) docs[path] = DocState(editor)
+        currentFile = path
         dirty = false
-        errorLine = null
+        errorLine = if (path == errorFile) errorLine else null
         completion = Completion.EMPTY
-        clearHistory()
-        prefs.edit().putString("last_file", name).apply()
+        lastSnapshotAt = 0
+        updateUndoFlags()
     }
 
-    fun openFile(name: String) {
-        if (name == currentFile) return
-        save(silent = true)
-        runCatching { loadFile(name) }.onFailure { message = "Could not open $name" }
+    fun openFile(path: String) {
+        val p = Workspace.normalize(path)
+        if (!isFile(p)) {
+            message = "Can't open $p"
+            return
+        }
         selectedTab = 0
+        if (p == currentFile) return
+        if (looksBinary(p)) {
+            message = "${Workspace.nameOf(p)} isn't a text file"
+            return
+        }
+        save(silent = true)
+        docs[currentFile]?.value = editor
+        runCatching { loadInto(p) }.onFailure {
+            message = "Could not open $p"
+            return
+        }
+        if (p !in openTabs) openTabs.add(p)
+        expandTo(p)
+        persistTabs()
+    }
+
+    private fun looksBinary(path: String): Boolean {
+        val ext = path.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext in setOf("png", "jpg", "jpeg", "gif", "webp", "pdf", "zip", "pkl", "joblib", "npy", "npz", "so", "apk", "mp3", "mp4")) return true
+        val f = ws.resolve(path)
+        if (f.length() > 3_000_000) return true
+        val head = f.inputStream().use { s -> ByteArray(1024).let { b -> b.copyOf(s.read(b).coerceAtLeast(0)) } }
+        return head.any { it == 0.toByte() }
+    }
+
+    fun closeTab(path: String, persist: Boolean = true) {
+        val idx = openTabs.indexOf(path)
+        if (idx < 0) return
+        if (path == currentFile) {
+            if (persist) save(silent = true)
+            openTabs.removeAt(idx)
+            docs.remove(path)
+            val next = openTabs.getOrNull(idx.coerceAtMost(openTabs.size - 1))
+            if (next != null) {
+                runCatching { loadInto(next) }
+            } else {
+                currentFile = ""
+                editor = TextFieldValue("")
+                dirty = false
+                updateUndoFlags()
+            }
+        } else {
+            openTabs.removeAt(idx)
+            docs.remove(path)
+        }
+        persistTabs()
     }
 
     fun save(silent: Boolean = false) {
+        if (currentFile.isEmpty()) return
         // Every file is written to disk when created, so "not dirty" means saved.
         if (!dirty) {
             if (!silent) message = "Already saved"
             return
         }
-        runCatching { repo.write(currentFile, editor.text) }
+        runCatching { ws.write(currentFile, editor.text) }
             .onSuccess {
                 dirty = false
-                refreshFiles()
-                if (!silent) message = "Saved $currentFile"
+                if (!silent) message = "Saved ${Workspace.nameOf(currentFile)}"
             }
             .onFailure { message = "Save failed: ${it.message}" }
     }
 
-    fun newFile(rawName: String) {
+    /** Creates [rawName] in folder [dir] ("" = root). Names may include sub-folders: "ml/train.py". */
+    fun newFile(dir: String, rawName: String) {
         save(silent = true)
-        val name = repo.uniqueName(ScriptRepository.sanitize(rawName))
-        repo.write(name, "# $name\n\n")
-        refreshFiles()
-        loadFile(name)
+        val parts = Workspace.normalize(rawName).split('/')
+        val sub = parts.dropLast(1).joinToString("/") { Workspace.sanitizeName(it, "") }
+        val folder = listOf(Workspace.normalize(dir), sub).filter { it.isNotEmpty() }.joinToString("/")
+        val name = Workspace.sanitizeName(parts.last())
+        val path = ws.uniquePath(folder, name)
+        val starter = if (name.endsWith(".py")) "# $name\n\n" else ""
+        runCatching { ws.write(path, starter) }.onFailure {
+            message = "Could not create $path: ${it.message}"
+            return
+        }
+        expandTo(path)
+        refreshTree()
+        openFile(path)
         editor = editor.copy(selection = TextRange(editor.text.length))
-        selectedTab = 0
     }
 
-    fun renameFile(from: String, rawTo: String) {
-        val to = ScriptRepository.sanitize(rawTo)
-        if (from == to) return
-        if (from == currentFile) save(silent = true)
-        if (repo.rename(from, to)) {
-            if (from == currentFile) {
-                currentFile = to
-                prefs.edit().putString("last_file", to).apply()
-            }
-            refreshFiles()
-            message = "Renamed to $to"
+    fun newFolder(dir: String, rawName: String) {
+        val clean = Workspace.normalize(rawName).split('/')
+            .joinToString("/") { Workspace.sanitizeName(it, "") }
+        val path = listOf(Workspace.normalize(dir), clean).filter { it.isNotEmpty() }.joinToString("/")
+        if (ws.exists(path)) {
+            message = "$path already exists"
+            return
+        }
+        if (runCatching { ws.mkdir(path) }.getOrDefault(false)) {
+            expanded = expanded + path
+            expandTo(path)
+            prefs.edit().putStringSet("expanded", expanded).apply()
+            refreshTree()
+            message = "Created folder $path"
         } else {
-            message = "A file named $to already exists"
+            message = "Could not create $path"
         }
     }
 
-    fun deleteFile(name: String) {
-        repo.delete(name)
-        refreshFiles()
-        if (name == currentFile) {
-            dirty = false
-            if (files.isNotEmpty()) loadFile(files.first()) else newFile("main.py")
+    /** Renames a file or folder in place (same parent folder). Open tabs follow. */
+    fun rename(path: String, rawName: String) {
+        val isDir = ws.isDir(path)
+        val name = Workspace.sanitizeName(rawName, defaultExt = "")
+        val to = listOf(Workspace.parentOf(path), name).filter { it.isNotEmpty() }.joinToString("/")
+        if (to == path) return
+        save(silent = true)
+        docs[currentFile]?.value = editor
+        if (!ws.rename(path, to)) {
+            message = "Can't rename: $name already exists"
+            return
         }
-        message = "Deleted $name"
+        fun moved(p: String): String = when {
+            p == path -> to
+            isDir && p.startsWith("$path/") -> to + p.removePrefix(path)
+            else -> p
+        }
+        for (i in openTabs.indices) openTabs[i] = moved(openTabs[i])
+        HashMap(docs).forEach { (k, v) -> docs.remove(k); docs[moved(k)] = v }
+        currentFile = moved(currentFile)
+        expanded = expanded.map { moved(it) }.toSet()
+        prefs.edit().putStringSet("expanded", expanded).apply()
+        persistTabs()
+        refreshTree()
+        message = "Renamed to $name"
     }
 
-    fun importFile(uri: Uri) {
-        runCatching { repo.importFrom(uri) }
+    fun delete(path: String) {
+        val isDir = ws.isDir(path)
+        val affected = openTabs.filter { it == path || (isDir && it.startsWith("$path/")) }
+        for (t in affected) closeTab(t, persist = false)
+        if (!runCatching { ws.delete(path) }.getOrDefault(false)) {
+            message = "Could not delete $path"
+        } else {
+            message = "Deleted ${Workspace.nameOf(path)}"
+        }
+        refreshTree()
+        if (openTabs.isEmpty() && currentFile.isEmpty()) {
+            firstPythonFile()?.let { openFile(it) }
+        }
+    }
+
+    fun importFile(uri: Uri, dir: String = "") {
+        runCatching { ws.importFrom(uri) }
             .onSuccess { (name, text) ->
-                save(silent = true)
-                repo.write(name, text)
-                refreshFiles()
-                loadFile(name)
-                selectedTab = 0
+                val path = ws.uniquePath(Workspace.normalize(dir), name)
+                ws.write(path, text)
+                refreshTree()
+                openFile(path)
                 message = "Imported $name"
             }
             .onFailure { message = "Import failed: ${it.message}" }
     }
 
     fun restoreLessons() {
-        repo.installStarters(force = true)
-        refreshFiles()
+        ws.installStarters(force = true)
+        refreshTree()
         message = "Starter lessons restored"
     }
+
+    // =========================================================================
+    // Workspace location + Termux connection
+    // =========================================================================
+    fun setSharedWorkspace(shared: Boolean) {
+        save(silent = true)
+        if (!ws.setShared(shared)) {
+            message = "Allow \"All files access\" for PyPocket first"
+            return
+        }
+        workspaceLabel = ws.rootLabel
+        docs.clear()
+        openTabs.clear()
+        currentFile = ""
+        editor = TextFieldValue("")
+        expanded = emptySet()
+        terminal.resetToRoot()
+        refreshTree()
+        val first = prefs.getString("last_file", null)?.takeIf { isFile(it) } ?: firstPythonFile()
+        if (first != null) openFile(first) else newFile("", "main.py")
+        message = if (shared) "Files now in Internal storage/PyPocket (Termux: ~/storage/shared/PyPocket)"
+        else "Files now in private app storage"
+    }
+
+    val serverToken: String get() = RemoteServer.tokenFor(getApplication())
+
+    fun setServer(on: Boolean) {
+        prefs.edit().putBoolean("server_on", on).apply()
+        val app = getApplication<Application>()
+        if (on) ServerService.start(app) else ServerService.stop(app)
+    }
+
+    fun newServerToken(): String = RemoteServer.resetToken(getApplication())
 }
