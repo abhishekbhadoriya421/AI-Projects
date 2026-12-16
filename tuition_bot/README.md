@@ -1,116 +1,164 @@
 # AI Tuition
 
-Your personal AI/ML tutor: short daily lessons, exercises and quizzes on your phone, powered by Claude.
-The server runs on this laptop; progress lives in your local MySQL; passed topics are added to your resume
-(the same resume JobBot uses to find and apply for jobs).
+AI Tuition is a personal tutor for AI and machine learning. It runs on your laptop and you study from your phone. It teaches 106 topics in order, one small step at a time, and remembers where you stopped.
 
-## Open it on your phone
+- **Learn:** short lessons, exercises, and answers to your doubts. You can attach code, files and screenshots.
+- **Quiz:** pass with 70% to finish a topic and open the next one.
+- **Plan:** 7 phases, 33 weeks and 106 topics, with your progress.
+- **Videos:** YouTube lessons for each topic, in English and Hindi.
+- **Termux help:** copy code from a lesson and run it on an Android phone.
 
-    https://abhisek.taila8570e.ts.net:8700      (Tailscale on the phone)
+## Tech used
 
-First time: open the **login link** (run `show_login.bat` on the laptop for the link, QR code and access key).
-Then Chrome menu ⋮ → **Install app**. The key is remembered on the phone.
-
-First run asks for two things, once:
-1. **MySQL root password**: creates database `tuition` + user `tutor` (only that database), then forgets the
-   root password. Or double-click `setup_db.bat` on the laptop.
-2. **Claude API key** (More → Tutor): create one at platform.claude.com → API keys. It needs a Console account
-   with credits (separate from a claude.ai plan). Until a key works, the tutor uses the local Ollama model, which
-   shares the GPU with JobBot and can take minutes per answer.
-
-## How learning works
-
-Learn tab: **▶ Today's lesson** → the tutor recaps yesterday, asks a warm-up on a weak area, teaches the current
-topic in small parts (**Next**, **Simpler please**, **Exercise**). Ask any doubt in the box; paste code or errors.
-When the topic is covered, tap **📝 Quiz**. Pass (70%+) → topic done, next topic starts, and if the topic carries a
-🎓 skill it is added to your resume.
-
-**Chat tools (made for coding in Termux on the phone):**
-- **▶ Termux** on every Python code block copies one command; paste it in Termux and it saves the file
-  (named by the code's `# file:` line) and runs it. **Copy** copies just the code.
-- **📋 Paste output**: copy what Termux printed (long-press → Copy), tap the chip, add a question, send.
-- **💡 Hint** (twice = stronger hint, three times = solution), **📱 Termux steps** (install + file + run + expected
-  output for the current lesson), **Hinglish** (re-explains in Hinglish).
-- After each answer: tap-able **quick replies**, **📋** copy, **🔊** read aloud, **↻** answer again.
-- While it answers, the send button becomes **■ Stop**. **🎤** voice input (long-press for Hindi).
-- More → Tutor → **Where I code**: phone on weekdays + laptop on weekends (default), always phone, or always laptop.
-  On phone days the tutor uses `pkg install`, `savefig` + `termux-open` for plots, short lines, and marks heavy
-  work as "🖥 Weekend laptop task".
-
-**🎬 Videos** (Learn chip, Progress card, or any topic in Plan): hand-ranked YouTube tutorials for the topic, in
-**English** and **हिंदी Hindi**. They play inside the app (or tap YouTube ↗ to open the YouTube app). Tap **Mark ✓**
-when done: it counts as study time and the tutor knows you watched it ("💬 Ask a doubt about it" pre-fills the chat).
-✕ hides a bad pick for good; **↻ Find new picks** searches again. Picks come from YouTube's public search (no key):
-teaching channels first (✓ e.g. StatQuest, 3Blue1Brown, Krish Naik, CampusX, Corey Schafer, freeCodeCamp),
-lesson-length videos, title must match the topic, newer videos for GenAI/cloud topics. The server fills in all
-106 topics in the background (current topic first, one every 90 s) and refreshes unfinished topics after 45 days.
-
-Memory: before every answer the server reads MySQL (current topic, last study day's notes and doubts, recent quiz
-scores, weak areas, resume skills, JobBot's skills gap) and gives it to Claude. More → Memory shows exactly what.
-Study notes for each day are written automatically after midnight.
-
-## Resume + JobBot
-
-- A skill is added only after a **passed quiz** (never for "mark done", never for future topics), because JobBot
-  lets its AI claim only what the resume says.
-- Saved through JobBot's API (`PUT /api/resume`, which keeps a backup in `job_bot/data/resume_backups/`), or
-  directly to `job_bot/my_resume.md` (also backed up) if JobBot is off.
-- Resume tab: skills earned (× to remove), coming up, "Employers want" (JobBot's skills gap), and
-  "Add a project you built" (the tutor writes bullets from your own description; invented numbers are dropped;
-  you review before saving).
-
-## Folder
-
-    tuition_bot/
-    ├── server.py            FastAPI app (port 8400), API + web app, background jobs
-    ├── tutor.py             Claude API (streaming, fallbacks, caching) + local Ollama fallback, prompts, quiz
-    ├── db.py                MySQL: setup, pool, queries, memory snapshot
-    ├── resume_link.py       resume editing + JobBot API link
-├── videos.py            YouTube tutorial picks per topic (search, ranking, cache)
-    ├── config.py            settings (data/settings.json) + encrypted secrets (data/secrets.json)
-    ├── security.py          DPAPI secrets, Tailscale-only access, lockout
-    ├── setup_db.py/.bat     one-time MySQL setup from the laptop
-    ├── sql/schema.sql       tables + views
-    ├── sql/seed_roadmap.sql 7 phases · 33 weeks · 106 topics
-    ├── web/                 phone app (index.html, app.js, style.css, sw.js, manifest)
-    ├── start_server.bat     run in a window      show_login.bat   login link/QR/key
-    ├── install_autostart.ps1  start hidden at every Windows login (-Remove to undo)
-    └── data/                token, settings, secrets, MySQL login, server.log (not in git)
-
-## Database (`tuition`)
-
-| table | what |
+| Part | Built with |
 |---|---|
-| study_plan | roadmap topics: phase, week, module, topic, status (pending/in_progress/completed), resume skill |
-| daily_logs | per day + topic: topic learned, summary notes, doubts asked, minutes |
-| quiz_scores | date, topic, score, total, percent, weak areas, questions + your answers |
-| chat_messages | the tutor conversation |
-| skills_earned | skills added to the resume (audit trail) |
-| topic_videos | tutorial videos picked per topic (English/Hindi), watched / hidden marks |
+| Server | Python, FastAPI, Uvicorn |
+| Database | MySQL 8 |
+| Cloud AI model | Claude API (`anthropic`) |
+| Local AI model | Ollama with `qwen3:4b-instruct` |
+| Phone app | HTML, CSS and JavaScript, installable (PWA) |
 
-Views `v_current_topic`, `v_progress`, `v_recent_quizzes`, `v_phase_progress` feed the tutor's memory.
+## How a lesson works
 
-## Safety
+```mermaid
+sequenceDiagram
+  participant P as Phone
+  participant S as Server
+  participant D as MySQL
+  participant A as Claude or Ollama
+  P->>S: POST /api/chat
+  S->>D: Save the question
+  S->>D: Read topic, notes, quiz scores, weak areas
+  S->>A: Teaching rules + learner context + recent messages
+  A-->>S: Answer, a few words at a time
+  S-->>P: The same words, as they arrive
+  S->>D: Save the answer
+```
 
-- The server listens on 127.0.0.1 only. Your phone reaches it through `tailscale serve` (HTTPS, your devices only).
-- Every request needs the access key; 20 wrong keys from one device → locked out 15 minutes.
-- Plain Wi-Fi (`http://192.168.x.x:8400`) is refused: it is unencrypted. To allow it anyway set
-  `"allow_wifi": true` in data/settings.json (not recommended). Internet tunnels (ngrok, Cloudflare Tunnel,
-  Tailscale Funnel) are refused unless `"allow_internet": true`; don't: Tailscale already gives you access from
-  anywhere, privately.
-- Claude key, MySQL password and access key are encrypted with your Windows login (DPAPI). A copy of data/ on
-  OneDrive or another PC can't be read.
-- New access key (logs out all phones): delete data/token.txt and restart.
+1. **Memory.** An AI model remembers nothing between requests. Before each answer, the server reads your current topic, last study notes, doubts, quiz scores and weak areas from MySQL and sends them with the question.
+2. **Streaming.** The answer arrives as NDJSON, one small JSON line at a time, so you can read while the model writes. A thread does the work, so the answer is saved even if the phone disconnects.
+3. **Quiz.** The model must return JSON in a fixed format. The server checks each question, and runs simple code questions in Python to confirm the right answer. Broken questions are dropped.
+4. **Progress.** A pass completes the topic, saves the score and starts the next topic.
 
-## Run / restart
+## How it talks to the AI model
 
-- Autostart is installed (Startup shortcut "AI Tuition"); it runs hidden, logs in data/server.log.
-- Restart after code changes: stop the `pythonw server.py` process on port 8400, then
-  `explorer.exe "<this folder>\start_server.bat"` (or log out/in).
-- Tailscale mapping (set once, survives reboots): `tailscale serve --bg --https=8700 http://127.0.0.1:8400`
+The code is in `tutor.py`. It picks the model in this order:
 
-## Cost (Claude API)
+1. **Claude**, if you saved an API key.
+2. **The local model in Ollama**, if there is no key or Claude fails before it starts answering. After an error, Claude is tried again later.
 
-Rough estimate at ~25 tutor messages a day with Claude Opus 5.5 (the default): about US$25/month. Claude Sonnet 5.5
-is about half that; Claude Haiku 5.5 is well under $1/month but teaches less well. Change it in More → Tutor
-(effort "low" also reduces cost). Prompt caching is on, so repeated context is billed at a fraction.
+### Local model (Ollama)
+
+[Ollama](https://ollama.com) runs the model on your laptop and listens on `http://127.0.0.1:11434`.
+
+- `GET /api/tags` checks that Ollama is running and has the model.
+- `POST /api/chat` sends the teaching rules, the learner context and the last 6 messages, with `"stream": true`. Ollama returns one JSON line for each piece of the answer.
+- For a quiz, the request also has the JSON format the answer must follow.
+- The Stop button closes the connection, and Ollama stops writing.
+
+Change these in `data/settings.json`, then restart:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `local_model` | `qwen3:4b-instruct` | Any chat model you have in Ollama |
+| `ollama_url` | `http://127.0.0.1:11434` | Where Ollama runs |
+| `local_ctx` | `6144` | How much text the model can read at once, in tokens |
+| `local_gpu_layers` | `99` | Layers on the graphics card. Use `0` for the processor only. |
+
+The local model is free and private, but slower. It teaches less well than Claude and cannot see images.
+
+### Claude
+
+The server streams from the Claude API and uses prompt caching, so repeated text costs less. Choose the model and effort in **More → Tutor**. Claude needs an API key with credit from [platform.claude.com](https://platform.claude.com).
+
+## Set up on a laptop
+
+These steps are for Windows. You need Python 3.10 or newer, MySQL 8, and either Ollama or a Claude API key.
+
+**1. Get the code**
+
+```powershell
+git clone -b email-hr-referrals-inbox https://github.com/abhishekbhadoriya421/AI-Projects.git
+cd AI-Projects\tuition_bot
+pip install -r requirements.txt
+```
+
+**2. Get the local model.** Skip this if you will use only Claude.
+
+```powershell
+ollama pull qwen3:4b-instruct
+```
+
+**3. Create the database**
+
+```powershell
+python setup_db.py
+```
+
+It asks for your MySQL root password and uses it once. It creates the database `tuition`, loads the 106 topics, and adds a user `tutor` that can open only this database.
+
+**4. Start it**
+
+```powershell
+python server.py
+```
+
+Then double-click `show_login.bat` for your access key. On the laptop, open `http://localhost:8400/#login=<key>`.
+
+**5. Choose your settings** under **More**:
+
+- Add your Claude API key, if you have one.
+- In **Quizzes**, turn off "Add skills to my resume when I pass a quiz". It needs a separate resume service that is not part of this project.
+- Set **Where I code** to phone, laptop or both.
+
+**Start with Windows (optional):** `powershell -ExecutionPolicy Bypass -File install_autostart.ps1`. Add `-Remove` to undo it.
+
+## Open it on a phone
+
+1. Install [Tailscale](https://tailscale.com) on the laptop and the phone, and sign in with the same account.
+2. Run this once on the laptop. It survives restarts:
+
+   ```powershell
+   tailscale serve --bg --https=8700 http://127.0.0.1:8400
+   ```
+
+3. Double-click `show_login.bat` and scan the QR code with the phone.
+4. In Chrome, open menu ⋮ → **Install app**.
+
+The laptop must be on and the server must be running.
+
+## Database
+
+| Table | What it holds |
+|---|---|
+| `study_plan` | The 106 topics and their status |
+| `daily_logs` | What you studied each day, doubts and minutes |
+| `quiz_scores` | Scores, questions, answers and weak areas |
+| `chat_messages` | The chat with the tutor |
+| `skills_earned` | Skills from passed quizzes |
+| `topic_videos` | Videos for each topic |
+
+The teacher's memory comes from these tables and four views: `v_current_topic`, `v_progress`, `v_recent_quizzes` and `v_phase_progress`.
+
+## Privacy
+
+- The server listens only on `127.0.0.1`. The phone reaches it through Tailscale.
+- Each request needs the access key. After 20 wrong keys, a device is locked out for 15 minutes.
+- The Claude key, MySQL password and access key are encrypted with your Windows account. Git ignores the `data/` folder.
+- With the local model, your chat stays on the laptop. With Claude, your questions and study context go to Anthropic.
+
+## Files
+
+```text
+server.py                API, login, streaming, background work (port 8400)
+tutor.py                 Claude and Ollama calls, teaching rules, quizzes
+db.py                    MySQL setup and queries
+videos.py                finds and ranks YouTube lessons
+chat_files.py            reads attached files
+config.py                settings and encrypted secrets
+security.py              encryption, device checks, lockout
+setup_db.py              creates the database
+sql/schema.sql           tables and views
+sql/seed_roadmap.sql     the 106 topics
+web/                     phone app
+```
